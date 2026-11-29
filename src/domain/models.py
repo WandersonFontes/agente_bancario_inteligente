@@ -81,6 +81,50 @@ class DadosEntrevista(BaseModel):
     num_dependentes: int = Field(..., ge=0)
     tem_dividas: Literal["sim", "não"]
 
+    @field_validator("renda_mensal", "despesas_fixas", mode="before")
+    @classmethod
+    def _parse_moeda(cls, v: object) -> float:
+        from src.domain.validators import parse_valor_monetario
+
+        if isinstance(v, (int, float, str)):
+            return parse_valor_monetario(v)
+        raise ValidationError("Valor monetário inválido.")
+
+    @field_validator("tipo_emprego", mode="before")
+    @classmethod
+    def _parse_emprego(cls, v: object) -> str:
+        from src.domain.score_calculator import normalizar_tipo_emprego
+
+        if not isinstance(v, str):
+            raise ValidationError("Tipo de emprego deve ser texto.")
+        return normalizar_tipo_emprego(v)
+
+    @field_validator("tem_dividas", mode="before")
+    @classmethod
+    def _parse_dividas(cls, v: object) -> str:
+        from src.domain.score_calculator import normalizar_tem_dividas
+
+        if isinstance(v, (str, bool)):
+            return normalizar_tem_dividas(v)
+        raise ValidationError("Indicador de dívidas inválido.")
+
+    @field_validator("num_dependentes", mode="before")
+    @classmethod
+    def _parse_dependentes(cls, v: object) -> int:
+        if isinstance(v, bool):
+            raise ValidationError("Número de dependentes inválido.")
+        if isinstance(v, int):
+            return v
+        if isinstance(v, float) and v.is_integer():
+            return int(v)
+        if isinstance(v, str) and v.strip():
+            texto = v.strip()
+            if texto.lstrip("-").isdigit():
+                return int(texto)
+        raise ValidationError(
+            "O número de dependentes deve ser um número inteiro maior ou igual a zero."
+        )
+
 
 class ResultadoAvaliacaoCredito(BaseModel):
     """Resultado determinístico da avaliação de aumento de limite."""

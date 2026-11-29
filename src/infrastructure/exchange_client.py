@@ -1,5 +1,7 @@
 """Cliente HTTP resiliente para consulta de câmbio (AwesomeAPI + Fallback Frankfurter + TTLCache)."""
 
+import threading
+
 import httpx
 from cachetools import TTLCache
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_fixed
@@ -37,10 +39,12 @@ class ExchangeClient:
         )
         ttl = cache_ttl_seconds if cache_ttl_seconds is not None else settings.fx_cache_ttl_seconds
         self._cache: TTLCache[str, CotacaoMoeda] = TTLCache(maxsize=cache_maxsize, ttl=ttl)
+        self._lock = threading.RLock()
 
     def limpar_cache(self) -> None:
-        """Limpa todas as entradas do cache em memória."""
-        self._cache.clear()
+        """Limpa todas as entradas do cache em memória de forma thread-safe."""
+        with self._lock:
+            self._cache.clear()
 
     def _fetch_awesomeapi(self, moeda: str) -> CotacaoMoeda:
         """Executa a chamada na AwesomeAPI com até 2 tentativas (1 retry curto) para erros de rede/5xx."""
@@ -88,7 +92,7 @@ class ExchangeClient:
         url = FRANKFURTER_API_URL.format(moeda=moeda)
         with httpx.Client(timeout=self.timeout_seconds) as client:
             response = client.get(url)
-            if response.status_code == 404:
+            if response.status_code in (404, 422):
                 raise MoedaNaoSuportadaError(f"Moeda '{moeda}' não encontrada na Frankfurter API.")
             response.raise_for_status()
             data = response.json()
@@ -126,13 +130,16 @@ class ExchangeClient:
                 erro=f"ERR_UNSUPPORTED_CURRENCY: {exc}",
             )
 
-        if moeda in self._cache:
-            return self._cache[moeda]
+        with self._lock:
+            cached = self._cache.get(moeda)
+        if cached is not None:
+            return cached
 
         # 1. Tentativa via AwesomeAPI (Primária)
         try:
             cotacao = self._fetch_awesomeapi(moeda)
-            self._cache[moeda] = cotacao
+            with self._lock:
+                self._cache[moeda] = cotacao
             return cotacao
         except MoedaNaoSuportadaError:
             logger.info(
@@ -150,14 +157,23 @@ class ExchangeClient:
         # 2. Tentativa via Frankfurter API (Fallback)
         try:
             cotacao = self._fetch_frankfurter(moeda)
-            self._cache[moeda] = cotacao
+            with self._lock:
+                self._cache[moeda] = cotacao
             return cotacao
         except MoedaNaoSuportadaError:
+            if primary_404:
+                return CotacaoMoeda(
+                    sucesso=False,
+                    moeda_origem=moeda,
+                    moeda_destino="BRL",
+                    erro="ERR_UNSUPPORTED_CURRENCY: Moeda não encontrada nas fontes de cotação.",
+                )
+            # A API primária falhou por rede/5xx e o BCE (Frankfurter) não lista esta moeda (ex.: ARS, BTC)
             return CotacaoMoeda(
                 sucesso=False,
                 moeda_origem=moeda,
                 moeda_destino="BRL",
-                erro="ERR_UNSUPPORTED_CURRENCY: Moeda não encontrada nas fontes de cotação.",
+                erro="SERVICO_CAMBIO_INDISPONIVEL",
             )
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             logger.error(

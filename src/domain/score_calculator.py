@@ -82,7 +82,9 @@ def calcular_novo_score(
     if isinstance(despesas, bool) or despesas < 0:
         raise ValidationError("As despesas mensais não podem ser negativas.")
     if isinstance(num_dependentes, bool) or not isinstance(num_dependentes, int) or num_dependentes < 0:
-        raise ValidationError("O número de dependentes deve ser um número inteiro maior ou igual a zero.")
+        raise ValidationError(
+            "O número de dependentes deve ser um número inteiro maior ou igual a zero."
+        )
 
     emprego_key = normalizar_tipo_emprego(tipo_emprego)
     dividas_key = normalizar_tem_dividas(tem_dividas)
