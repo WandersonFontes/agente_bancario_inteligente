@@ -1,0 +1,22 @@
+# Ambientes virtuais e cache Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# Variáveis de ambiente locais
+.env
+
+# Logs e locks temporários
+logs/*.log
+logs/*.log.*
+data/*.lock
+data/*.tmp
+
+# IDEs e Sistema
+.vscode/
+.idea/
+.DS_Store
