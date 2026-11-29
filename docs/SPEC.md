@@ -117,28 +117,30 @@ from langchain_core.messages import BaseMessage
 
 AgentType = Literal["triagem", "credito", "entrevista", "cambio"]
 
+
 class ClienteAutenticado(TypedDict):
-    cpf: str                     # Somente dígitos (11 chars)
+    cpf: str  # Somente dígitos (11 chars)
     nome: str
-    data_nascimento: str         # ISO YYYY-MM-DD
-    score_atual: int             # 0 a 1000
-    limite_atual: float          # Valor em BRL
+    data_nascimento: str  # ISO YYYY-MM-DD
+    score_atual: int  # 0 a 1000
+    limite_atual: float  # Valor em BRL
+
 
 class AgentState(TypedDict):
     # Histórico completo de mensagens (HumanMessage, AIMessage, ToolMessage)
     messages: Annotated[list[BaseMessage], add_messages]
-    
+
     # Controle de roteamento e ciclo de vida
-    active_agent: AgentType      # Inicia como "triagem"
-    is_authenticated: bool       # Inicia como False
-    auth_attempts: int           # Inicia em 0 (máx 3)
-    conversation_ended: bool     # Inicia como False; True trava o input na UI
-    end_reason: Optional[str]    # Ex: "solicitacao_usuario", "falha_autenticacao", "concluido"
-    
+    active_agent: AgentType  # Inicia como "triagem"
+    is_authenticated: bool  # Inicia como False
+    auth_attempts: int  # Inicia em 0 (máx 3)
+    conversation_ended: bool  # Inicia como False; True trava o input na UI
+    end_reason: Optional[str]  # Ex: "solicitacao_usuario", "falha_autenticacao", "concluido"
+
     # Contexto compartilhado entre agentes
     cliente: Optional[ClienteAutenticado]
     last_handoff_reason: Optional[str]
-    pending_limit_request: Optional[float] # Guarda valor desejado caso vá para entrevista e volte
+    pending_limit_request: Optional[float]  # Guarda valor desejado caso vá para entrevista e volte
 ```
 
 ---
@@ -221,9 +223,9 @@ def autenticar_cliente(cpf_bruto: str, data_nascimento_bruta: str) -> dict:
         }
     """
 
+
 def transferir_atendimento(
-    destino: Literal["credito", "entrevista", "cambio"],
-    contexto_resumo: str
+    destino: Literal["credito", "entrevista", "cambio"], contexto_resumo: str
 ) -> Command:
     """
     Transfere silenciosamente o controle para a habilidade especializada.
@@ -282,6 +284,7 @@ def consultar_limite_credito() -> dict:
     Returns:
         {"cpf": str, "limite_atual": float, " limite_formatado": str} # Nota: score não precisa ser exposto ao cliente a menos que perguntado.
     """
+
 
 def solicitar_aumento_limite(novo_limite_solicitado: float) -> dict:
     """
@@ -347,7 +350,7 @@ def processar_entrevista_score(
     tipo_emprego: Literal["formal", "autônomo", "desempregado"],
     despesas_fixas: float,
     num_dependentes: int,
-    tem_dividas: Literal["sim", "não"]
+    tem_dividas: Literal["sim", "não"],
 ) -> dict:
     """
     Calcula deterministicamente o novo score de crédito (0 a 1000) com fórmula ponderada
@@ -527,17 +530,17 @@ def normalizar_e_validar_entradas(cpf_raw: str, dob_raw: str) -> tuple[str, str]
 
 ```python
 def avaliar_aumento_limite(cpf: str, novo_limite: float) -> str:
-    cliente = repositorio_clientes.buscar_por_cpf(cpf) # Lê dado fresco do CSV
-    
+    cliente = repositorio_clientes.buscar_por_cpf(cpf)  # Lê dado fresco do CSV
+
     if novo_limite <= cliente.limite_atual:
         raise RegraNegocioError(
             f"O novo limite solicitado (R$ {novo_limite:.2f}) deve ser superior "
             f"ao limite atual (R$ {cliente.limite_atual:.2f})."
         )
-    
+
     faixa = repositorio_scores.buscar_faixa(cliente.score)
     # Onde buscar_faixa seleciona a linha: score_minimo <= cliente.score <= score_maximo
-    
+
     if novo_limite <= faixa.limite_maximo_permitido:
         return "aprovado"
     return "rejeitado"
@@ -568,6 +571,7 @@ PESO_DIVIDAS = {
     "não": 100,
 }
 
+
 def calcular_novo_score(
     renda_mensal: float,
     despesas: float,
@@ -579,7 +583,7 @@ def calcular_novo_score(
     emprego_key = tipo_emprego.strip().lower()
     if emprego_key == "autonomo":
         emprego_key = "autônomo"
-        
+
     dividas_key = tem_dividas.strip().lower()
     if dividas_key in ("nao", "false", "n", "não"):
         dividas_key = "não"
@@ -790,7 +794,7 @@ banco-agil-agent/
 ```ini
 # Provedor de LLM: "gemini" (padrão recomendado), "groq" ou "openai"
 LLM_PROVIDER=gemini
-LLM_MODEL=gemini-2.5-flash
+LLM_MODEL=gemini-3.5-flash-lite
 LLM_TEMPERATURE=0.1
 
 # Chaves de API (preencha a chave correspondente ao provedor escolhido)
