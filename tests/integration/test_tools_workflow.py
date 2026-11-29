@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 import pytest
 import respx
+from filelock import Timeout
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
@@ -126,6 +127,19 @@ class TestAuthAndTriageToolsWorkflow:
         assert state["is_authenticated"] is False
         assert state["conversation_ended"] is True
         assert state["end_reason"] == "max_tentativas_auth"
+
+        # 6. 4ª tentativa mesmo com dados válidos deve continuar bloqueada pela guarda determinística
+        cmd_err4 = autenticar_cliente.func(
+            cpf_bruto="123.456.789-01",
+            data_nascimento_bruta="15/05/1990",
+            state=state,
+            tool_call_id="call_err_4",
+        )
+        state, res_err4 = _apply_command(state, cmd_err4)
+        assert res_err4["sucesso"] is False
+        assert res_err4["bloqueado"] is True
+        assert state["is_authenticated"] is False
+        assert state["conversation_ended"] is True
 
     def test_bloqueio_transferir_atendimento_sem_autenticacao(self) -> None:
         state = create_initial_state()
@@ -303,8 +317,17 @@ class TestFullCreditInterviewApprovalWorkflow:
 
 class TestExchangeAndEndToolsWorkflow:
     @respx.mock
-    def test_consultar_cotacao_moeda_e_encerrar_atendimento(self) -> None:
+    def test_consultar_cotacao_moeda_exige_autenticacao_e_encerrar_atendimento(self) -> None:
         get_exchange_client().limpar_cache()
+
+        # Sem autenticação deve bloquear imediatamente sem chamar rede
+        unauth = consultar_cotacao_moeda.func(
+            codigo_ou_nome_moeda="dólar",
+            state={"is_authenticated": False},
+        )
+        assert unauth["sucesso"] is False
+        assert "NAO_AUTENTICADO" in str(unauth["erro"])
+
         respx.get("https://economia.awesomeapi.com.br/json/last/USD-BRL").mock(
             return_value=httpx.Response(
                 200,
@@ -322,7 +345,10 @@ class TestExchangeAndEndToolsWorkflow:
             )
         )
 
-        cotacao = consultar_cotacao_moeda.invoke({"codigo_ou_nome_moeda": "dólar"})
+        cotacao = consultar_cotacao_moeda.func(
+            codigo_ou_nome_moeda="dólar",
+            state={"is_authenticated": True},
+        )
         assert cotacao["sucesso"] is True
         assert cotacao["moeda_origem"] == "USD"
         assert cotacao["cotacao_compra"] == 5.75
@@ -337,3 +363,64 @@ class TestExchangeAndEndToolsWorkflow:
         assert res_end["conversation_ended"] is True
         assert state["conversation_ended"] is True
         assert state["end_reason"] == "solicitacao_cliente"
+
+    def test_strings_monetarias_e_tratamento_erros_csv_lock_nas_tools(
+        self, temp_data_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        state = create_initial_state()
+        state["is_authenticated"] = True
+        state["cliente"] = {
+            "cpf": "12345678901",
+            "nome": "Ana Beatriz Souza",
+            "data_nascimento": "1990-05-15",
+            "score_atual": 420,
+            "limite_atual": 2000.00,
+        }
+
+        # 1. Aceita strings monetárias em processar_entrevista_score e float inteiro em dependentes
+        cmd_score = processar_entrevista_score.func(
+            renda_mensal="R$ 8.000,00",
+            tipo_emprego="CLT",
+            despesas_fixas="R$ 2.000,00",
+            num_dependentes=1.0,
+            tem_dividas="nao",
+            state=state,
+            tool_call_id="call_str_score",
+        )
+        state, res_score = _apply_command(state, cmd_score)
+        assert res_score["sucesso"] is True
+        assert res_score["novo_score"] == 600
+
+        # 2. Aceita string monetária em solicitar_aumento_limite
+        cmd_lim = solicitar_aumento_limite.func(
+            novo_limite_solicitado="R$ 4.500,00",
+            state=state,
+            tool_call_id="call_str_lim",
+        )
+        state, res_lim = _apply_command(state, cmd_lim)
+        assert res_lim["sucesso_operacao"] is True
+        assert res_lim["status_pedido"] == "aprovado"
+
+        # 3. Simula Timeout de FileLock em consultar_limite_credito -> retorna ERR_FILE_LOCK_TIMEOUT controlado
+        def _raise_timeout(*_args: Any, **_kwargs: Any) -> Any:
+            raise Timeout(str(temp_data_dir / "clientes.csv.lock"))
+
+        monkeypatch.setattr(CSVRepository, "buscar_cliente", _raise_timeout)
+        cmd_lock = consultar_limite_credito.func(state=state, tool_call_id="call_lock_err")
+        _, res_lock = _apply_command(state, cmd_lock)
+        assert res_lock["sucesso"] is False
+        assert res_lock["erro_tecnico"] == "ERR_FILE_LOCK_TIMEOUT"
+
+        # 4. Simula CSV ausente em solicitar_aumento_limite -> retorna ERR_CSV_MISSING controlado
+        def _raise_missing(*_args: Any, **_kwargs: Any) -> Any:
+            raise FileNotFoundError("clientes.csv ausente")
+
+        monkeypatch.setattr(CSVRepository, "processar_solicitacao_aumento", _raise_missing)
+        cmd_missing = solicitar_aumento_limite.func(
+            novo_limite_solicitado=5000.0,
+            state=state,
+            tool_call_id="call_csv_missing",
+        )
+        _, res_missing = _apply_command(state, cmd_missing)
+        assert res_missing["sucesso"] is False
+        assert res_missing["erro_tecnico"] == "ERR_CSV_MISSING"

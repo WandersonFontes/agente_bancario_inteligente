@@ -48,9 +48,7 @@ class TestExchangeClient:
         awesome_route = respx.get("https://economia.awesomeapi.com.br/json/last/EUR-BRL").mock(
             return_value=httpx.Response(503, text="Service Unavailable")
         )
-        frankfurter_route = respx.get(
-            "https://api.frankfurter.app/latest?from=EUR&to=BRL"
-        ).mock(
+        frankfurter_route = respx.get("https://api.frankfurter.app/latest?from=EUR&to=BRL").mock(
             return_value=httpx.Response(
                 200,
                 json={
@@ -92,6 +90,43 @@ class TestExchangeClient:
     def test_moeda_invalida_retorna_erro_amigavel_sem_excecao(self) -> None:
         client = ExchangeClient()
         res = client.consultar_cotacao("moeda_inexistente_123")
+        assert res.sucesso is False
+        assert res.erro is not None
+        assert "ERR_UNSUPPORTED_CURRENCY" in res.erro
+
+    @respx.mock
+    def test_awesomeapi_503_para_moeda_nao_bce_ars_retorna_indisponibilidade(self) -> None:
+        """
+        Se a AwesomeAPI falhar com 503 para ARS/BTC e a Frankfurter retornar 404/422
+        (pois o BCE não lista ARS/BTC), o erro deve ser SERVICO_CAMBIO_INDISPONIVEL
+        e não ERR_UNSUPPORTED_CURRENCY.
+        """
+        respx.get("https://economia.awesomeapi.com.br/json/last/ARS-BRL").mock(
+            return_value=httpx.Response(503, text="Service Unavailable")
+        )
+        respx.get("https://api.frankfurter.app/latest?from=ARS&to=BRL").mock(
+            return_value=httpx.Response(404, json={"message": "not found"})
+        )
+
+        client = ExchangeClient(timeout_seconds=0.5, cache_ttl_seconds=60)
+        res = client.consultar_cotacao("peso argentino")
+
+        assert res.sucesso is False
+        assert res.moeda_origem == "ARS"
+        assert res.erro == "SERVICO_CAMBIO_INDISPONIVEL"
+
+    @respx.mock
+    def test_404_em_ambas_apis_para_codigo_iso_inexistente_retorna_unsupported(self) -> None:
+        respx.get("https://economia.awesomeapi.com.br/json/last/XYZ-BRL").mock(
+            return_value=httpx.Response(404, json={"status": 404})
+        )
+        respx.get("https://api.frankfurter.app/latest?from=XYZ&to=BRL").mock(
+            return_value=httpx.Response(422, json={"message": "unprocessable"})
+        )
+
+        client = ExchangeClient(timeout_seconds=0.5, cache_ttl_seconds=60)
+        res = client.consultar_cotacao("XYZ")
+
         assert res.sucesso is False
         assert res.erro is not None
         assert "ERR_UNSUPPORTED_CURRENCY" in res.erro
