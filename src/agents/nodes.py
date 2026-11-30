@@ -23,6 +23,8 @@ from src.agents.state import AgentState, AgentType
 from src.config.logger import logger
 from src.config.settings import Settings
 from src.domain.models import ValidationError
+from src.domain.score_calculator import normalizar_tem_dividas, normalizar_tipo_emprego
+from src.domain.validators import parse_valor_monetario
 from src.tools.common_tools import MAX_HANDOFF_HOPS, encerrar_atendimento, transferir_atendimento
 from src.tools.credit_tools import consultar_limite_credito, solicitar_aumento_limite
 from src.tools.exchange_tools import consultar_cotacao_moeda
@@ -126,6 +128,40 @@ def entry_router_node(state: AgentState) -> Command[AgentDestinations]:
     )
 
 
+_MONETARY_TOOL_FIELDS = {
+    "novo_limite_solicitado",
+    "valor_limite_pendente",
+    "renda_mensal",
+    "despesas_fixas",
+}
+
+
+def _coerce_raw_tool_args(raw_args: dict[str, Any]) -> dict[str, Any]:
+    """
+    Normaliza entradas textuais/numéricas comuns geradas por LLMs (ex.: 'R$ 4.500,00',
+    'CLT', 'nao', 1.0) antes da validação estrita do schema Pydantic da ferramenta,
+    permitindo manter o JSON Schema público das `@tool`s com tipos escalares puros (sem `anyOf`).
+    """
+    coerced = dict(raw_args)
+    for key, val in list(coerced.items()):
+        if val is None:
+            continue
+        if key in _MONETARY_TOOL_FIELDS and isinstance(val, (int, float, str)):
+            coerced[key] = parse_valor_monetario(val)
+        elif key == "tipo_emprego" and isinstance(val, str):
+            coerced[key] = normalizar_tipo_emprego(val)
+        elif key == "tem_dividas" and isinstance(val, (str, bool)):
+            coerced[key] = normalizar_tem_dividas(val)
+        elif key == "num_dependentes":
+            if isinstance(val, bool):
+                raise ValidationError("Número de dependentes inválido.")
+            if isinstance(val, float) and val.is_integer():
+                coerced[key] = int(val)
+            elif isinstance(val, str) and val.strip().lstrip("-").isdigit():
+                coerced[key] = int(val.strip())
+    return coerced
+
+
 def _validate_and_invoke_tool(
     tool_obj: BaseTool,
     tool_args: dict[str, Any],
@@ -136,13 +172,14 @@ def _validate_and_invoke_tool(
     Valida os argumentos fornecidos pelo LLM contra o schema Pydantic (`args_schema`)
     e a assinatura da ferramenta antes de invocá-la com `state` e `tool_call_id` injetados.
     """
+    normalized_input = _coerce_raw_tool_args(tool_args)
     args_schema = getattr(tool_obj, "args_schema", None)
-    validated_args = dict(tool_args)
+    validated_args = dict(normalized_input)
     if args_schema is not None and hasattr(args_schema, "model_validate"):
         schema_fields = getattr(args_schema, "model_fields", {})
         # Filtra campos injetados automaticamente pelo LangGraph caso ausentes em tool_args
-        candidate_args = {k: v for k, v in tool_args.items() if k in schema_fields}
-        unexpected_keys = set(tool_args) - set(schema_fields) - {"state", "tool_call_id"}
+        candidate_args = {k: v for k, v in normalized_input.items() if k in schema_fields}
+        unexpected_keys = set(normalized_input) - set(schema_fields) - {"state", "tool_call_id"}
         if unexpected_keys:
             raise ValidationError(
                 f"Argumentos inesperados para '{tool_obj.name}': {sorted(unexpected_keys)}."

@@ -14,11 +14,13 @@ from src.domain.validators import formatar_brl
 from src.infrastructure.csv_repository import CSVRepository
 
 SAUDACAO_INICIAL = (
-    "Olá! Bem-vindo(a) ao atendimento digital do **Banco Ágil**. 🏦\n\n"
-    "Posso ajudar você com **consulta e aumento de limite de crédito**, "
-    "**atualização do seu perfil financeiro** ou **cotação de moedas estrangeiras em tempo real**.\n\n"
-    "Como posso ajudar você hoje? Para começarmos, você já pode me dizer o que precisa "
-    "ou informar seu **CPF** e **data de nascimento**."
+    "Olá! Seja bem-vindo ao **Banco Ágil**. 👋\n\n"
+    "Sou seu assistente virtual. Por aqui, você pode acessar os seguintes serviços:\n\n"
+    "- 💳 Consultar seu limite de crédito;\n"
+    "- 📈 Solicitar aumento de limite;\n"
+    "- 👤 Atualizar seu perfil financeiro;\n"
+    "- 💱 Consultar cotações de moedas estrangeiras em tempo real.\n\n"
+    "**O que você gostaria de fazer hoje?**"
 )
 
 _PLACEHOLDER_KEYS = {"", "sua_chave_gemini_aqui", "sua_chave_aqui", "your_api_key_here"}
@@ -263,7 +265,7 @@ def renderizar_chat_principal() -> None:
     """Renderiza o cabeçalho, avisos de configuração, histórico de mensagens e campo de input."""
     cfg = _obter_session_settings()
     st.title("🏦 Banco Ágil — Atendimento Digital")
-    st.caption("Assistente Virtual Inteligente • Crédito, Atualização Financeira e Câmbio")
+    st.caption("Atendimento inteligente, simples e ágil.")
 
     key_ok, provider, env_var = _verificar_api_key_ativa(cfg)
     if not key_ok:

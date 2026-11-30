@@ -313,6 +313,87 @@ class CSVRepository:
         faixa = encontrar_faixa_por_score(score, faixas)
         return faixa.limite_maximo_permitido
 
+    def _criar_solicitacao_pendente_unlocked(
+        self,
+        cpf_limpo: str,
+        limite_atual: float,
+        novo_limite_solicitado: float,
+        data_hora_solicitacao: str | None = None,
+    ) -> SolicitacaoAumentoLimite:
+        """Persiste uma solicitação com `status_pedido = 'pendente'` (deve ser chamado sob lock)."""
+        timestamp = (
+            data_hora_solicitacao
+            if data_hora_solicitacao is not None
+            else datetime.now(_TZ_BRT).isoformat(timespec="microseconds")
+        )
+        solicitacao = SolicitacaoAumentoLimite(
+            cpf_cliente=cpf_limpo,
+            data_hora_solicitacao=timestamp,
+            limite_atual=round(float(limite_atual), 2),
+            novo_limite_solicitado=round(float(novo_limite_solicitado), 2),
+            status_pedido="pendente",
+        )
+        rows = (
+            self._read_rows_unlocked(self.solicitacoes_path) if self.solicitacoes_path.exists() else []
+        )
+        rows.append(
+            {
+                "cpf_cliente": solicitacao.cpf_cliente,
+                "data_hora_solicitacao": solicitacao.data_hora_solicitacao,
+                "limite_atual": f"{solicitacao.limite_atual:.2f}",
+                "novo_limite_solicitado": f"{solicitacao.novo_limite_solicitado:.2f}",
+                "status_pedido": solicitacao.status_pedido,
+            }
+        )
+        self._write_rows_atomic_unlocked(
+            self.solicitacoes_path,
+            _SOLICITACOES_FIELDNAMES,
+            rows,
+        )
+        return solicitacao
+
+    def _atualizar_status_solicitacao_unlocked(
+        self,
+        cpf_limpo: str,
+        data_hora_solicitacao: str,
+        novo_status: StatusPedido,
+    ) -> SolicitacaoAumentoLimite:
+        """Atualiza o `status_pedido` de uma solicitação existente (deve ser chamado sob lock)."""
+        rows = self._read_rows_unlocked(self.solicitacoes_path)
+        solicitacao_atualizada: SolicitacaoAumentoLimite | None = None
+        target_idx: int | None = None
+
+        for idx, row in enumerate(rows):
+            if (
+                str(row.get("cpf_cliente", "")).strip() == cpf_limpo
+                and str(row.get("data_hora_solicitacao", "")).strip() == data_hora_solicitacao
+            ):
+                target_idx = idx
+
+        if target_idx is not None:
+            row_copy = dict(rows[target_idx])
+            row_copy["status_pedido"] = novo_status
+            rows[target_idx] = row_copy
+            solicitacao_atualizada = SolicitacaoAumentoLimite(
+                cpf_cliente=cpf_limpo,
+                data_hora_solicitacao=data_hora_solicitacao,
+                limite_atual=float(row_copy["limite_atual"]),
+                novo_limite_solicitado=float(row_copy["novo_limite_solicitado"]),
+                status_pedido=novo_status,
+            )
+
+        if solicitacao_atualizada is None:
+            raise CSVRepositoryError(
+                f"Solicitação não encontrada para CPF {cpf_limpo} em {data_hora_solicitacao}."
+            )
+
+        self._write_rows_atomic_unlocked(
+            self.solicitacoes_path,
+            _SOLICITACOES_FIELDNAMES,
+            rows,
+        )
+        return solicitacao_atualizada
+
     def criar_solicitacao_pendente(
         self,
         cpf_cliente: str,
@@ -325,43 +406,14 @@ class CSVRepository:
         em `solicitacoes_aumento_limite.csv` usando escrita atômica sob FileLock.
         """
         cpf_limpo = validar_e_normalizar_cpf(cpf_cliente)
-        timestamp = (
-            data_hora_solicitacao
-            if data_hora_solicitacao is not None
-            else datetime.now(_TZ_BRT).isoformat(timespec="microseconds")
-        )
-
-        solicitacao = SolicitacaoAumentoLimite(
-            cpf_cliente=cpf_limpo,
-            data_hora_solicitacao=timestamp,
-            limite_atual=round(float(limite_atual), 2),
-            novo_limite_solicitado=round(float(novo_limite_solicitado), 2),
-            status_pedido="pendente",
-        )
-
         lock = self._get_lock(self.solicitacoes_path)
         with lock:
-            if self.solicitacoes_path.exists():
-                rows = self._read_rows_unlocked(self.solicitacoes_path)
-            else:
-                rows = []
-
-            rows.append(
-                {
-                    "cpf_cliente": solicitacao.cpf_cliente,
-                    "data_hora_solicitacao": solicitacao.data_hora_solicitacao,
-                    "limite_atual": f"{solicitacao.limite_atual:.2f}",
-                    "novo_limite_solicitado": f"{solicitacao.novo_limite_solicitado:.2f}",
-                    "status_pedido": solicitacao.status_pedido,
-                }
+            return self._criar_solicitacao_pendente_unlocked(
+                cpf_limpo=cpf_limpo,
+                limite_atual=limite_atual,
+                novo_limite_solicitado=novo_limite_solicitado,
+                data_hora_solicitacao=data_hora_solicitacao,
             )
-            self._write_rows_atomic_unlocked(
-                self.solicitacoes_path,
-                _SOLICITACOES_FIELDNAMES,
-                rows,
-            )
-
-        return solicitacao
 
     def atualizar_status_solicitacao(
         self,
@@ -385,42 +437,11 @@ class CSVRepository:
         cpf_limpo = validar_e_normalizar_cpf(cpf_cliente)
         lock = self._get_lock(self.solicitacoes_path)
         with lock:
-            rows = self._read_rows_unlocked(self.solicitacoes_path)
-            solicitacao_atualizada: SolicitacaoAumentoLimite | None = None
-
-            # Localiza o índice da última linha correspondente (priorizando status 'pendente')
-            target_idx: int | None = None
-            for idx, row in enumerate(rows):
-                if (
-                    str(row.get("cpf_cliente", "")).strip() == cpf_limpo
-                    and str(row.get("data_hora_solicitacao", "")).strip() == data_hora_solicitacao
-                ):
-                    target_idx = idx
-
-            if target_idx is not None:
-                row_copy = dict(rows[target_idx])
-                row_copy["status_pedido"] = novo_status
-                rows[target_idx] = row_copy
-                solicitacao_atualizada = SolicitacaoAumentoLimite(
-                    cpf_cliente=cpf_limpo,
-                    data_hora_solicitacao=data_hora_solicitacao,
-                    limite_atual=float(row_copy["limite_atual"]),
-                    novo_limite_solicitado=float(row_copy["novo_limite_solicitado"]),
-                    status_pedido=novo_status,
-                )
-
-            if solicitacao_atualizada is None:
-                raise CSVRepositoryError(
-                    f"Solicitação não encontrada para CPF {cpf_limpo} em {data_hora_solicitacao}."
-                )
-
-            self._write_rows_atomic_unlocked(
-                self.solicitacoes_path,
-                _SOLICITACOES_FIELDNAMES,
-                rows,
+            return self._atualizar_status_solicitacao_unlocked(
+                cpf_limpo=cpf_limpo,
+                data_hora_solicitacao=data_hora_solicitacao,
+                novo_status=novo_status,
             )
-
-        return solicitacao_atualizada
 
     def listar_clientes(self) -> list[Cliente]:
         """Retorna todos os clientes cadastrados em `clientes.csv` sob FileLock."""
@@ -505,39 +526,19 @@ class CSVRepository:
                 teto_faixa=faixa.limite_maximo_permitido,
             )
 
-            timestamp = (
-                data_hora_solicitacao
-                if data_hora_solicitacao is not None
-                else datetime.now(_TZ_BRT).isoformat(timespec="microseconds")
-            )
-            solicitacao = SolicitacaoAumentoLimite(
-                cpf_cliente=cpf_limpo,
-                data_hora_solicitacao=timestamp,
-                limite_atual=round(float(cliente_atual.limite_atual), 2),
-                novo_limite_solicitado=round(float(novo_limite_solicitado), 2),
-                status_pedido="pendente",
+            # 1. Registra formalmente o pedido como 'pendente' em solicitacoes_aumento_limite.csv
+            sol_pendente = self._criar_solicitacao_pendente_unlocked(
+                cpf_limpo=cpf_limpo,
+                limite_atual=cliente_atual.limite_atual,
+                novo_limite_solicitado=novo_limite_solicitado,
+                data_hora_solicitacao=data_hora_solicitacao,
             )
 
-            sol_rows = (
-                self._read_rows_unlocked(self.solicitacoes_path)
-                if self.solicitacoes_path.exists()
-                else []
-            )
-            # Transição formal pendente -> aprovado/rejeitado sob o mesmo lock exclusivo
-            solicitacao.status_pedido = avaliacao.status
-            sol_rows.append(
-                {
-                    "cpf_cliente": solicitacao.cpf_cliente,
-                    "data_hora_solicitacao": solicitacao.data_hora_solicitacao,
-                    "limite_atual": f"{solicitacao.limite_atual:.2f}",
-                    "novo_limite_solicitado": f"{solicitacao.novo_limite_solicitado:.2f}",
-                    "status_pedido": solicitacao.status_pedido,
-                }
-            )
-            self._write_rows_atomic_unlocked(
-                self.solicitacoes_path,
-                _SOLICITACOES_FIELDNAMES,
-                sol_rows,
+            # 2. Transiciona o status de 'pendente' para 'aprovado' ou 'rejeitado' sob o mesmo lock
+            solicitacao = self._atualizar_status_solicitacao_unlocked(
+                cpf_limpo=cpf_limpo,
+                data_hora_solicitacao=sol_pendente.data_hora_solicitacao,
+                novo_status=avaliacao.status,
             )
 
             cliente_final = cliente_atual

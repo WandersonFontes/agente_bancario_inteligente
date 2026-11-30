@@ -17,6 +17,7 @@ from src.agents.llm_factory import (
     LLMConfigurationError,
     create_chat_model,
     is_authentication_error,
+    resolve_gemini_model_name,
 )
 from src.agents.prompts import (
     build_credit_system_prompt,
@@ -92,16 +93,21 @@ class TestLLMFactoryAndPrompts:
         with pytest.raises(LLMConfigurationError, match="OPENAI_API_KEY"):
             create_chat_model(cfg_openai)
 
-    def test_llm_factory_instancia_provedores_e_respeita_modelo_explicito(self) -> None:
-        m_gemini = create_chat_model(
+    def test_llm_factory_instancia_provedores_e_substitui_modelos_legados(self) -> None:
+        # Modelo ativo explícito é preservado integralmente
+        m_active = create_chat_model(
             Settings(
                 llm_provider="gemini",
-                llm_model="gemini-2.5-flash",
+                llm_model="gemini-3.5-flash-lite",
                 google_api_key="test-key-123",
             )
         )
-        assert m_gemini is not None
-        assert "gemini-2.5-flash" in str(getattr(m_gemini, "model", ""))
+        assert m_active is not None
+        assert "gemini-3.5-flash-lite" in str(getattr(m_active, "model", ""))
+
+        # Modelo legado 2.5 é migrado automaticamente para gemini-4-hydrogen
+        assert resolve_gemini_model_name("gemini-2.5-flash") == "gemini-4-hydrogen"
+        assert resolve_gemini_model_name("gemini-4-hydrogen") == "gemini-4-hydrogen"
 
         m_groq = create_chat_model(Settings(llm_provider="groq", groq_api_key="gsk_test_123"))
         assert m_groq is not None
@@ -111,6 +117,33 @@ class TestLLMFactoryAndPrompts:
 
         assert is_authentication_error(RuntimeError("401 Unauthorized: API_KEY_INVALID")) is True
         assert is_authentication_error(RuntimeError("503 Service Unavailable")) is False
+
+    def test_schemas_publicos_das_tools_sao_escalares_puros_sem_anyof_misto(self) -> None:
+        """
+        Garante que os JSON Schemas enviados ao Gemini, Groq e OpenAI usam tipos
+        escalares puros (number, integer, string/enum), evitando `anyOf` heterogêneo.
+        """
+        from langchain_core.utils.function_calling import convert_to_openai_tool
+
+        from src.tools.credit_tools import solicitar_aumento_limite
+        from src.tools.interview_tools import processar_entrevista_score
+
+        credit_schema = convert_to_openai_tool(solicitar_aumento_limite)["function"]["parameters"][
+            "properties"
+        ]
+        assert credit_schema["novo_limite_solicitado"]["type"] == "number"
+        assert "anyOf" not in credit_schema["novo_limite_solicitado"]
+
+        int_schema = convert_to_openai_tool(processar_entrevista_score)["function"]["parameters"][
+            "properties"
+        ]
+        assert int_schema["renda_mensal"]["type"] == "number"
+        assert int_schema["despesas_fixas"]["type"] == "number"
+        assert int_schema["num_dependentes"]["type"] == "integer"
+        assert int_schema["tipo_emprego"]["type"] == "string"
+        assert set(int_schema["tipo_emprego"]["enum"]) == {"formal", "autônomo", "desempregado"}
+        assert int_schema["tem_dividas"]["type"] == "string"
+        assert set(int_schema["tem_dividas"]["enum"]) == {"sim", "não"}
 
     def test_system_prompts_injetam_contexto_sem_expor_score_bruto_em_credito(self) -> None:
         state_exemplo = {
@@ -140,6 +173,10 @@ class TestLLMFactoryAndPrompts:
         assert "420" not in p_credit
         assert "UMA pergunta por vez" in p_interview
         assert "consultar_cotacao_moeda" in p_exchange
+
+        # Turno inicial não autenticado inclui nota anti-repetição da saudação de boas-vindas
+        p_triage_inicial = build_triage_system_prompt({"is_authenticated": False, "messages": []})
+        assert "NÃO repita 'Bem-vindo ao Banco Ágil'" in p_triage_inicial
 
 
 class TestGraphHandoffsAndRouting:
@@ -512,7 +549,7 @@ class TestGraphHandoffsAndRouting:
                 ],
             ),
             AIMessage(content="Informe seus dados financeiros."),
-            # Turno 2: LLM chama APENAS processar_entrevista_score (sem transferir_atendimento!)
+            # Turno 2: LLM chama APENAS processar_entrevista_score (mesmo enviando strings monetárias!)
             AIMessage(
                 content="",
                 tool_calls=[
@@ -520,11 +557,11 @@ class TestGraphHandoffsAndRouting:
                         "id": "call_score_only",
                         "name": "processar_entrevista_score",
                         "args": {
-                            "renda_mensal": 8000.0,
-                            "tipo_emprego": "formal",
-                            "despesas_fixas": 2000.0,
-                            "num_dependentes": 1,
-                            "tem_dividas": "não",
+                            "renda_mensal": "R$ 8.000,00",
+                            "tipo_emprego": "CLT",
+                            "despesas_fixas": "R$ 2.000,00",
+                            "num_dependentes": 1.0,
+                            "tem_dividas": "nao",
                         },
                     }
                 ],
@@ -536,7 +573,7 @@ class TestGraphHandoffsAndRouting:
                     {
                         "id": "call_credit_reapprove",
                         "name": "solicitar_aumento_limite",
-                        "args": {"novo_limite_solicitado": 4500.0},
+                        "args": {"novo_limite_solicitado": "R$ 4.500,00"},
                     }
                 ],
             ),
@@ -554,6 +591,8 @@ class TestGraphHandoffsAndRouting:
         assert "R$ 4.500,00 foi aprovado" in out2["resposta"]
         assert out2["state_snapshot"]["active_agent"] == "credito"
         assert out2["state_snapshot"]["cliente"]["limite_atual"] == 4500.00
+        # Após aprovar, last_handoff_reason transiente é limpo
+        assert out2["state_snapshot"]["last_handoff_reason"] is None
 
     def test_bloqueio_tool_fora_de_escopo_argumentos_invalidos_e_recusa_entrevista(self) -> None:
         """

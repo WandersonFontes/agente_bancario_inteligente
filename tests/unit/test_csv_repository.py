@@ -144,8 +144,22 @@ class TestCSVRepositoryScoreESolicitacoes:
             csv_repo.processar_solicitacao_aumento("12345678901", 2000.00)
         assert csv_repo.listar_solicitacoes() == []
 
-        # 2. Aprovação atômica atualiza ambos os CSVs na mesma transação
-        avaliacao, sol, cli = csv_repo.processar_solicitacao_aumento("12345678901", 2400.00)
+        # 2. Aprovação atômica executa ciclo real 'pendente' -> 'aprovado' e atualiza ambos os CSVs
+        status_gravados: list[str] = []
+        orig_write = csv_repo._write_rows_atomic_unlocked
+
+        def _spy_write(csv_path, fieldnames, rows):  # type: ignore[no-untyped-def]
+            if csv_path == csv_repo.solicitacoes_path and rows:
+                status_gravados.append(rows[-1]["status_pedido"])
+            return orig_write(csv_path, fieldnames, rows)
+
+        csv_repo._write_rows_atomic_unlocked = _spy_write  # type: ignore[method-assign]
+        try:
+            avaliacao, sol, cli = csv_repo.processar_solicitacao_aumento("12345678901", 2400.00)
+        finally:
+            csv_repo._write_rows_atomic_unlocked = orig_write  # type: ignore[method-assign]
+
+        assert status_gravados == ["pendente", "aprovado"]
         assert avaliacao.status == "aprovado"
         assert sol.status_pedido == "aprovado"
         assert cli.limite_atual == 2400.00

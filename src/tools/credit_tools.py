@@ -128,7 +128,7 @@ def consultar_limite_credito(
 
 @tool
 def solicitar_aumento_limite(
-    novo_limite_solicitado: float | str,
+    novo_limite_solicitado: float,
     state: Annotated[dict[str, Any] | None, InjectedState] = None,
     tool_call_id: Annotated[str, InjectedToolCallId] = "",
 ) -> Command:
@@ -276,6 +276,7 @@ def solicitar_aumento_limite(
             update={
                 "cliente": cliente_dict,
                 "pending_limit_request": None,
+                "last_handoff_reason": None,
                 "messages": [
                     ToolMessage(
                         content=json.dumps(payload, ensure_ascii=False),
@@ -300,16 +301,18 @@ def solicitar_aumento_limite(
             "financeira (entrevista de crédito) para reavaliar seu score."
         ),
     }
-    return Command(
-        update={
-            "cliente": cliente_dict,
-            "pending_limit_request": valor_solicitado,
-            "messages": [
-                ToolMessage(
-                    content=json.dumps(payload, ensure_ascii=False),
-                    tool_call_id=tool_call_id,
-                    name="solicitar_aumento_limite",
-                )
-            ],
-        }
-    )
+    rejection_updates: dict[str, Any] = {
+        "cliente": cliente_dict,
+        "pending_limit_request": valor_solicitado,
+        "messages": [
+            ToolMessage(
+                content=json.dumps(payload, ensure_ascii=False),
+                tool_call_id=tool_call_id,
+                name="solicitar_aumento_limite",
+            )
+        ],
+    }
+    if current_state.get("last_handoff_reason") == "retorno_entrevista":
+        rejection_updates["last_handoff_reason"] = "reanalise_pos_entrevista_concluida"
+
+    return Command(update=rejection_updates)
