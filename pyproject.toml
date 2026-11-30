@@ -16,6 +16,7 @@ filterwarnings = [
 [tool.ruff]
 line-length = 105
 target-version = "py311"
+extend-exclude = ["*.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "N"]
