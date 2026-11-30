@@ -1,8 +1,23 @@
+[project]
+name = "banco-agil-agent"
+version = "1.0.0"
+description = "Sistema Multiagente de Atendimento Bancário Inteligente — Banco Ágil"
+readme = "README.md"
+requires-python = ">=3.11"
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-ra -q"
+filterwarnings = [
+    "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:langsmith.*",
+]
 
 [tool.ruff]
 line-length = 105
 target-version = "py311"
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "N"]
+ignore = ["E501"]

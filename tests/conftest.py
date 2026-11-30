@@ -33,9 +33,7 @@ def temp_data_dir(tmp_path: Path) -> Path:
 
     (data_dir / "clientes.csv").write_text(CLIENTES_CSV_FIXTURE, encoding="utf-8")
     (data_dir / "score_limite.csv").write_text(SCORE_LIMITE_CSV_FIXTURE, encoding="utf-8")
-    (data_dir / "solicitacoes_aumento_limite.csv").write_text(
-        SOLICITACOES_CSV_FIXTURE, encoding="utf-8"
-    )
+    (data_dir / "solicitacoes_aumento_limite.csv").write_text(SOLICITACOES_CSV_FIXTURE, encoding="utf-8")
     return data_dir
 
 

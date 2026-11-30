@@ -8,26 +8,22 @@ import streamlit as st
 from src.agents.graph import build_graph, obter_snapshot_estado, processar_mensagem_usuario
 from src.agents.state import create_initial_state
 from src.config.logger import logger
-from src.config.settings import settings
+from src.config.settings import Settings
+from src.config.settings import settings as default_settings
+from src.domain.validators import formatar_brl
 from src.infrastructure.csv_repository import CSVRepository
 
 SAUDACAO_INICIAL = (
-    "Olá! Bem-vindo(a) ao atendimento digital do **Banco Ágil**. 🏦\n\n"
-    "Posso ajudar você com **consulta e aumento de limite de crédito**, "
-    "**atualização do seu perfil financeiro** ou **cotação de moedas estrangeiras em tempo real**.\n\n"
-    "Como posso ajudar você hoje? Para começarmos, você já pode me dizer o que precisa "
-    "ou informar seu **CPF** e **data de nascimento**."
+    "Olá! Seja bem-vindo ao **Banco Ágil**. 👋\n\n"
+    "Sou seu assistente virtual. Por aqui, você pode acessar os seguintes serviços:\n\n"
+    "- 💳 Consultar seu limite de crédito;\n"
+    "- 📈 Solicitar aumento de limite;\n"
+    "- 👤 Atualizar seu perfil financeiro;\n"
+    "- 💱 Consultar cotações de moedas estrangeiras em tempo real.\n\n"
+    "**O que você gostaria de fazer hoje?**"
 )
 
 _PLACEHOLDER_KEYS = {"", "sua_chave_gemini_aqui", "sua_chave_aqui", "your_api_key_here"}
-
-
-def _formatar_brl(valor: float | None) -> str:
-    """Formata um valor numérico em Reais (BRL)."""
-    if valor is None:
-        return "—"
-    texto = f"{float(valor):,.2f}"
-    return "R$ " + texto.replace(",", "_").replace(".", ",").replace("_", ".")
 
 
 def _formatar_cpf_exibicao(cpf: str) -> str:
@@ -45,41 +41,65 @@ def _formatar_data_br(data_iso: str) -> str:
     return data_iso
 
 
-def _verificar_api_key_ativa() -> tuple[bool, str, str]:
+def _obter_session_settings() -> Settings:
+    """Retorna uma cópia isolada de `Settings` exclusiva da sessão atual do navegador."""
+    if "session_settings" not in st.session_state:
+        st.session_state.session_settings = default_settings.model_copy(deep=True)
+    return st.session_state.session_settings
+
+
+def _verificar_api_key_ativa(cfg: Settings) -> tuple[bool, str, str]:
     """
-    Verifica se o provedor de LLM atual possui uma chave de API configurada.
+    Verifica se o provedor de LLM da sessão atual possui uma chave de API configurada.
     Retorna `(configurada: bool, provider: str, env_var_name: str)`.
     """
-    provider = settings.llm_provider.strip().lower()
+    provider = cfg.llm_provider.strip().lower()
     if provider == "gemini":
-        key = (settings.google_api_key or "").strip()
+        key = (cfg.google_api_key or "").strip()
         return key not in _PLACEHOLDER_KEYS, "gemini", "GOOGLE_API_KEY"
     if provider == "groq":
-        key = (settings.groq_api_key or "").strip()
+        key = (cfg.groq_api_key or "").strip()
         return key not in _PLACEHOLDER_KEYS, "groq", "GROQ_API_KEY"
     if provider == "openai":
-        key = (settings.openai_api_key or "").strip()
+        key = (cfg.openai_api_key or "").strip()
         return key not in _PLACEHOLDER_KEYS, "openai", "OPENAI_API_KEY"
     return False, provider, "GOOGLE_API_KEY"
 
 
-def _aplicar_api_key_temporaria(provider: str, api_key: str) -> None:
-    """Aplica em memória uma chave de API informada pelo usuário na sidebar."""
+def aplicar_api_key_sessao(provider: str, api_key: str) -> None:
+    """
+    Aplica uma chave de API exclusivamente na `session_state` da aba atual
+    (sem jamais mutar o singleton global `default_settings`) e recompila o grafo da sessão.
+    """
     limpa = api_key.strip()
     if not limpa:
         return
+
+    cfg = _obter_session_settings()
+    update_map: dict[str, str] = {}
     if provider == "gemini":
-        settings.google_api_key = limpa
+        update_map["google_api_key"] = limpa
     elif provider == "groq":
-        settings.groq_api_key = limpa
+        update_map["groq_api_key"] = limpa
     elif provider == "openai":
-        settings.openai_api_key = limpa
+        update_map["openai_api_key"] = limpa
+
+    if update_map:
+        novo_cfg = cfg.model_copy(update=update_map)
+        st.session_state.session_settings = novo_cfg
+        # Preserva o checkpointer existente caso já haja conversa em andamento na mesma aba
+        existing_saver = getattr(st.session_state.get("graph"), "checkpointer", None)
+        st.session_state.graph = build_graph(
+            checkpointer=existing_saver,
+            custom_settings=novo_cfg,
+        )
 
 
 def inicializar_sessao(forcar_reset: bool = False) -> None:
     """Inicializa ou reinicia o estado da sessão no `st.session_state`."""
+    cfg = _obter_session_settings()
     if forcar_reset or "graph" not in st.session_state:
-        st.session_state.graph = build_graph()
+        st.session_state.graph = build_graph(custom_settings=cfg)
 
     if forcar_reset or "thread_id" not in st.session_state:
         st.session_state.thread_id = str(uuid.uuid4())
@@ -111,7 +131,6 @@ def encerrar_conversa_manual() -> None:
     snapshot["end_reason"] = "encerrado_manual_ui"
     st.session_state.graph_snapshot = snapshot
 
-    # Sincroniza o estado no checkpointer do LangGraph caso a thread já tenha sido iniciada
     try:
         config = {"configurable": {"thread_id": st.session_state.thread_id}}
         st.session_state.graph.update_state(
@@ -128,35 +147,27 @@ def encerrar_conversa_manual() -> None:
 
 
 def carregar_clientes_referencia() -> list[dict[str, str]]:
-    """Carrega a lista de clientes de `clientes.csv` para exibir no painel técnico do avaliador."""
+    """Carrega a lista de clientes via `CSVRepository` sob `FileLock` para o painel técnico."""
     repo = CSVRepository()
-    if not repo.clientes_path.exists():
-        return []
     try:
-        import csv
-
-        with repo.clientes_path.open(mode="r", encoding="utf-8", newline="") as f:
-            reader = csv.DictReader(f)
-            tabela: list[dict[str, str]] = []
-            for row in reader:
-                cpf_raw = str(row.get("cpf", "")).strip()
-                dob_raw = str(row.get("data_nascimento", "")).strip()
-                tabela.append(
-                    {
-                        "Nome": str(row.get("nome", "")).strip(),
-                        "CPF": _formatar_cpf_exibicao(cpf_raw),
-                        "Nascimento": _formatar_data_br(dob_raw),
-                        "Score": str(row.get("score", "")).strip(),
-                        "Limite": _formatar_brl(float(row.get("limite_atual", 0.0))),
-                    }
-                )
-            return tabela
+        clientes = repo.listar_clientes()
+        return [
+            {
+                "Nome": cli.nome,
+                "CPF": _formatar_cpf_exibicao(cli.cpf),
+                "Nascimento": _formatar_data_br(cli.data_nascimento),
+                "Score": str(cli.score),
+                "Limite": formatar_brl(cli.limite_atual),
+            }
+            for cli in clientes
+        ]
     except Exception:  # noqa: BLE001
         return []
 
 
 def renderizar_sidebar() -> None:
     """Renderiza a barra lateral com controles de atendimento, configuração rápida e painel técnico."""
+    cfg = _obter_session_settings()
     with st.sidebar:
         st.markdown("## 🏦 Banco Ágil")
         st.caption("Atendimento Inteligente Multiagente")
@@ -182,8 +193,7 @@ def renderizar_sidebar() -> None:
                 encerrar_conversa_manual()
                 st.rerun()
 
-        # Verificação e input opcional de API Key para facilitar a avaliação
-        key_ok, provider, env_var = _verificar_api_key_ativa()
+        key_ok, provider, env_var = _verificar_api_key_ativa(cfg)
         if not key_ok:
             st.divider()
             st.warning(
@@ -196,8 +206,8 @@ def renderizar_sidebar() -> None:
                 key="sidebar_api_key_input",
             )
             if temp_key:
-                _aplicar_api_key_temporaria(provider, temp_key)
-                st.success("Chave aplicada para esta sessão!")
+                aplicar_api_key_sessao(provider, temp_key)
+                st.success("Chave aplicada exclusivamente para esta sessão!")
                 st.rerun()
 
         st.divider()
@@ -214,19 +224,16 @@ def renderizar_sidebar() -> None:
             st.markdown("##### Estado Interno em Tempo Real")
             status_badge = "✅ Autenticado" if is_auth else "🔒 Não Autenticado"
             st.markdown(f"- **Status de Autenticação:** {status_badge}")
-            st.markdown(
-                f"- **Cliente:** {cliente.get('nome', '—')} "
-                f"(`{cliente.get('cpf', '—')}`)"
-            )
+            st.markdown(f"- **Cliente:** {cliente.get('nome', '—')} (`{cliente.get('cpf', '—')}`)")
             st.markdown(f"- **Tentativas de Auth:** `{auth_attempts}/3`")
             st.markdown(f"- **Agente Especialista Ativo:** `{active_agent}` *(oculto ao cliente)*")
 
             score_val = cliente.get("score_atual", "—")
-            limite_val = _formatar_brl(cliente.get("limite_atual"))
+            limite_val = formatar_brl(cliente.get("limite_atual"))
             st.markdown(f"- **Limite / Score em Sessão:** `{limite_val}` / Score `{score_val}`")
 
             if pending_req is not None:
-                st.markdown(f"- **Pedido Pendente:** `{_formatar_brl(pending_req)}`")
+                st.markdown(f"- **Pedido Pendente:** `{formatar_brl(pending_req)}`")
 
             if conv_ended:
                 st.markdown(
@@ -244,13 +251,23 @@ def renderizar_sidebar() -> None:
             else:
                 st.info("Arquivo `data/clientes.csv` não encontrado.")
 
+            if st.button(
+                "♻️ Restaurar Dados de Demonstração",
+                use_container_width=True,
+                help="Restaura os 3 arquivos CSV para os valores iniciais do README e reinicia a sessão",
+            ):
+                CSVRepository().restaurar_dados_demonstracao()
+                inicializar_sessao(forcar_reset=True)
+                st.rerun()
+
 
 def renderizar_chat_principal() -> None:
     """Renderiza o cabeçalho, avisos de configuração, histórico de mensagens e campo de input."""
+    cfg = _obter_session_settings()
     st.title("🏦 Banco Ágil — Atendimento Digital")
-    st.caption("Assistente Virtual Inteligente • Crédito, Atualização Financeira e Câmbio")
+    st.caption("Atendimento inteligente, simples e ágil.")
 
-    key_ok, provider, env_var = _verificar_api_key_ativa()
+    key_ok, provider, env_var = _verificar_api_key_ativa(cfg)
     if not key_ok:
         st.warning(
             f"⚠️ **Configuração Necessária:** A variável `{env_var}` para o provedor "
@@ -259,7 +276,6 @@ def renderizar_chat_principal() -> None:
             "à esquerda para iniciar o atendimento."
         )
 
-    # Histórico de mensagens visíveis ao cliente (sempre com o mesmo avatar unificado 🏦)
     for msg in st.session_state.get("ui_messages", []):
         role = msg.get("role", "assistant")
         avatar = "🏦" if role == "assistant" else "👤"
@@ -303,9 +319,7 @@ def renderizar_chat_principal() -> None:
                         "Desculpe, ocorreu uma instabilidade momentânea ao processar sua mensagem. "
                         "Por favor, tente enviar novamente em alguns instantes."
                     )
-                    snapshot = obter_snapshot_estado(
-                        st.session_state.graph, st.session_state.thread_id
-                    )
+                    snapshot = obter_snapshot_estado(st.session_state.graph, st.session_state.thread_id)
 
             st.markdown(resposta)
 

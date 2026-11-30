@@ -9,10 +9,11 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from src.agents.llm_factory import LLMConfigurationError
-from src.agents.nodes import build_agent_node, entry_router_node, execute_agent_tools
+from src.agents.llm_factory import LLMAuthenticationError, LLMConfigurationError
+from src.agents.nodes import build_agent_node, build_tools_node, entry_router_node
 from src.agents.state import AgentState, create_initial_state
 from src.config.logger import logger
+from src.config.settings import Settings
 
 DEFAULT_RECURSION_LIMIT = 15
 
@@ -50,16 +51,17 @@ def _extract_last_assistant_reply(messages: list[BaseMessage]) -> str:
 def build_graph(
     llm: BaseChatModel | None = None,
     checkpointer: BaseCheckpointSaver | None = None,
+    custom_settings: Settings | None = None,
 ) -> CompiledStateGraph:
     """
     Constrói e compila o `StateGraph` do Banco Ágil com os 4 agentes especializados,
-    roteador de entrada por agente ativo e nós de ferramentas capazes de realizar
+    roteador de entrada por agente ativo e nós de ferramentas tipados capazes de realizar
     handoffs implícitos no mesmo turno via `Command(goto=...)`.
 
     Args:
         llm: Instância opcional de `BaseChatModel` (útil para injeção de mocks em testes).
-             Se `None`, instancia dinamicamente via `llm_factory.create_chat_model()`.
         checkpointer: Checkpointer do LangGraph. Se `None`, utiliza `MemorySaver()`.
+        custom_settings: Configurações isoladas da sessão (evita mutação global de chaves).
     """
     workflow = StateGraph(AgentState)
 
@@ -67,16 +69,28 @@ def build_graph(
     workflow.add_node("entry_router", entry_router_node)
 
     # 2. Nós dos 4 agentes
-    workflow.add_node("agente_triagem", build_agent_node("triagem", llm=llm))
-    workflow.add_node("agente_credito", build_agent_node("credito", llm=llm))
-    workflow.add_node("agente_entrevista", build_agent_node("entrevista", llm=llm))
-    workflow.add_node("agente_cambio", build_agent_node("cambio", llm=llm))
+    workflow.add_node(
+        "agente_triagem",
+        build_agent_node("triagem", llm=llm, custom_settings=custom_settings),
+    )
+    workflow.add_node(
+        "agente_credito",
+        build_agent_node("credito", llm=llm, custom_settings=custom_settings),
+    )
+    workflow.add_node(
+        "agente_entrevista",
+        build_agent_node("entrevista", llm=llm, custom_settings=custom_settings),
+    )
+    workflow.add_node(
+        "agente_cambio",
+        build_agent_node("cambio", llm=llm, custom_settings=custom_settings),
+    )
 
-    # 3. Nós executores de ferramentas de cada agente
-    workflow.add_node("tools_triagem", lambda s: execute_agent_tools("triagem", s))
-    workflow.add_node("tools_credito", lambda s: execute_agent_tools("credito", s))
-    workflow.add_node("tools_entrevista", lambda s: execute_agent_tools("entrevista", s))
-    workflow.add_node("tools_cambio", lambda s: execute_agent_tools("cambio", s))
+    # 3. Nós executores de ferramentas tipados de cada agente
+    workflow.add_node("tools_triagem", build_tools_node("triagem"))
+    workflow.add_node("tools_credito", build_tools_node("credito"))
+    workflow.add_node("tools_entrevista", build_tools_node("entrevista"))
+    workflow.add_node("tools_cambio", build_tools_node("cambio"))
 
     # 4. Ponto de entrada sempre passa pelo entry_router
     workflow.add_edge(START, "entry_router")
@@ -128,7 +142,6 @@ def processar_mensagem_usuario(
         "recursion_limit": recursion_limit,
     }
 
-    # Verifica se é o primeiro turno desta thread para inicializar os campos padrão do estado
     try:
         existing = graph.get_state(config)
         has_existing_state = bool(existing and existing.values)
@@ -150,6 +163,19 @@ def processar_mensagem_usuario(
             "resposta": resposta,
             "state_snapshot": snapshot,
             "erro": None,
+        }
+    except LLMAuthenticationError as exc:
+        logger.error(
+            f"Chave de API inválida na thread {thread_id}: {exc}",
+            extra={"thread_id": thread_id, "event": "llm_auth_error"},
+        )
+        return {
+            "resposta": (
+                "Não foi possível autenticar no provedor de IA: a chave de API informada foi "
+                "recusada ou é inválida. Verifique sua chave no arquivo `.env` ou na barra lateral."
+            ),
+            "state_snapshot": obter_snapshot_estado(graph, thread_id),
+            "erro": "ERR_LLM_AUTH",
         }
     except LLMConfigurationError as exc:
         logger.error(

@@ -13,7 +13,12 @@ from langchain_core.tools import BaseTool
 from pydantic import Field
 
 from src.agents.graph import build_graph, obter_snapshot_estado, processar_mensagem_usuario
-from src.agents.llm_factory import LLMConfigurationError, create_chat_model
+from src.agents.llm_factory import (
+    LLMConfigurationError,
+    create_chat_model,
+    is_authentication_error,
+    resolve_gemini_model_name,
+)
 from src.agents.prompts import (
     build_credit_system_prompt,
     build_exchange_system_prompt,
@@ -88,21 +93,57 @@ class TestLLMFactoryAndPrompts:
         with pytest.raises(LLMConfigurationError, match="OPENAI_API_KEY"):
             create_chat_model(cfg_openai)
 
-    def test_llm_factory_instancia_provedores_com_chaves_configuradas(self) -> None:
-        m_gemini = create_chat_model(
-            Settings(llm_provider="gemini", google_api_key="test-key-123")
+    def test_llm_factory_instancia_provedores_e_substitui_modelos_legados(self) -> None:
+        # Modelo ativo explícito é preservado integralmente
+        m_active = create_chat_model(
+            Settings(
+                llm_provider="gemini",
+                llm_model="gemini-3.5-flash-lite",
+                google_api_key="test-key-123",
+            )
         )
-        assert m_gemini is not None
+        assert m_active is not None
+        assert "gemini-3.5-flash-lite" in str(getattr(m_active, "model", ""))
 
-        m_groq = create_chat_model(
-            Settings(llm_provider="groq", groq_api_key="gsk_test_123")
-        )
+        # Modelo legado 2.5 é migrado automaticamente para gemini-4-hydrogen
+        assert resolve_gemini_model_name("gemini-2.5-flash") == "gemini-4-hydrogen"
+        assert resolve_gemini_model_name("gemini-4-hydrogen") == "gemini-4-hydrogen"
+
+        m_groq = create_chat_model(Settings(llm_provider="groq", groq_api_key="gsk_test_123"))
         assert m_groq is not None
 
-        m_openai = create_chat_model(
-            Settings(llm_provider="openai", openai_api_key="sk-test-123")
-        )
+        m_openai = create_chat_model(Settings(llm_provider="openai", openai_api_key="sk-test-123"))
         assert m_openai is not None
+
+        assert is_authentication_error(RuntimeError("401 Unauthorized: API_KEY_INVALID")) is True
+        assert is_authentication_error(RuntimeError("503 Service Unavailable")) is False
+
+    def test_schemas_publicos_das_tools_sao_escalares_puros_sem_anyof_misto(self) -> None:
+        """
+        Garante que os JSON Schemas enviados ao Gemini, Groq e OpenAI usam tipos
+        escalares puros (number, integer, string/enum), evitando `anyOf` heterogêneo.
+        """
+        from langchain_core.utils.function_calling import convert_to_openai_tool
+
+        from src.tools.credit_tools import solicitar_aumento_limite
+        from src.tools.interview_tools import processar_entrevista_score
+
+        credit_schema = convert_to_openai_tool(solicitar_aumento_limite)["function"]["parameters"][
+            "properties"
+        ]
+        assert credit_schema["novo_limite_solicitado"]["type"] == "number"
+        assert "anyOf" not in credit_schema["novo_limite_solicitado"]
+
+        int_schema = convert_to_openai_tool(processar_entrevista_score)["function"]["parameters"][
+            "properties"
+        ]
+        assert int_schema["renda_mensal"]["type"] == "number"
+        assert int_schema["despesas_fixas"]["type"] == "number"
+        assert int_schema["num_dependentes"]["type"] == "integer"
+        assert int_schema["tipo_emprego"]["type"] == "string"
+        assert set(int_schema["tipo_emprego"]["enum"]) == {"formal", "autônomo", "desempregado"}
+        assert int_schema["tem_dividas"]["type"] == "string"
+        assert set(int_schema["tem_dividas"]["enum"]) == {"sim", "não"}
 
     def test_system_prompts_injetam_contexto_sem_expor_score_bruto_em_credito(self) -> None:
         state_exemplo = {
@@ -132,6 +173,10 @@ class TestLLMFactoryAndPrompts:
         assert "420" not in p_credit
         assert "UMA pergunta por vez" in p_interview
         assert "consultar_cotacao_moeda" in p_exchange
+
+        # Turno inicial não autenticado inclui nota anti-repetição da saudação de boas-vindas
+        p_triage_inicial = build_triage_system_prompt({"is_authenticated": False, "messages": []})
+        assert "NÃO repita 'Bem-vindo ao Banco Ágil'" in p_triage_inicial
 
 
 class TestGraphHandoffsAndRouting:
@@ -198,9 +243,7 @@ class TestGraphHandoffsAndRouting:
                 )
             ),
             # Turno 2 - Passo 1 (Entry Router vai direto para Agente de Crédito!): consulta limite
-            AIMessage(
-                content="Perfeito! Seu limite atual permanece R$ 2.000,00 enquanto iniciamos."
-            ),
+            AIMessage(content="Perfeito! Seu limite atual permanece R$ 2.000,00 enquanto iniciamos."),
         ]
 
         fake_llm = ScriptedToolChatModel(responses=scripted_responses)
@@ -279,9 +322,7 @@ class TestGraphHandoffsAndRouting:
                     },
                 ],
             ),
-            AIMessage(
-                content="Vamos atualizar seus dados! Para começar, qual é a sua renda mensal?"
-            ),
+            AIMessage(content="Vamos atualizar seus dados! Para começar, qual é a sua renda mensal?"),
             # Turno 2 (já em agente_entrevista): cliente fornece os dados finais -> calcula score e transfere para crédito
             AIMessage(
                 content="",
@@ -410,3 +451,246 @@ class TestGraphHandoffsAndRouting:
         assert out_after["state_snapshot"]["conversation_ended"] is True
         assert fake_llm.call_index == 1
         assert obter_snapshot_estado(graph, thread_id)["conversation_ended"] is True
+
+    def test_bloqueio_deterministico_na_terceira_falha_de_autenticacao_no_grafo(self) -> None:
+        """
+        Valida ponta a ponta no StateGraph que 3 falhas semânticas consecutivas de login
+        encerram deterministicamente o atendimento (goto=END) com despedida cordial, sem
+        pedir CPF novamente.
+        """
+        scripted_responses = [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "c_f1",
+                        "name": "autenticar_cliente",
+                        "args": {"cpf_bruto": "12345678901", "data_nascimento_bruta": "01/01/1999"},
+                    }
+                ],
+            ),
+            AIMessage(content="Os dados não conferem. Restam 2 tentativas."),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "c_f2",
+                        "name": "autenticar_cliente",
+                        "args": {"cpf_bruto": "12345678901", "data_nascimento_bruta": "01/01/1998"},
+                    }
+                ],
+            ),
+            AIMessage(content="Os dados não conferem. Resta 1 tentativa."),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "c_f3",
+                        "name": "autenticar_cliente",
+                        "args": {"cpf_bruto": "12345678901", "data_nascimento_bruta": "01/01/1997"},
+                    }
+                ],
+            ),
+        ]
+
+        fake_llm = ScriptedToolChatModel(responses=scripted_responses)
+        graph = build_graph(llm=fake_llm)
+        tid = "sessao-3-falhas-grafo"
+
+        r1 = processar_mensagem_usuario(graph, tid, "CPF 12345678901 nasc 01/01/1999")
+        assert r1["state_snapshot"]["auth_attempts"] == 1
+        assert r1["state_snapshot"]["conversation_ended"] is False
+
+        r2 = processar_mensagem_usuario(graph, tid, "CPF 12345678901 nasc 01/01/1998")
+        assert r2["state_snapshot"]["auth_attempts"] == 2
+        assert r2["state_snapshot"]["conversation_ended"] is False
+
+        r3 = processar_mensagem_usuario(graph, tid, "CPF 12345678901 nasc 01/01/1997")
+        assert r3["erro"] is None
+        assert r3["state_snapshot"]["auth_attempts"] == 3
+        assert r3["state_snapshot"]["is_authenticated"] is False
+        assert r3["state_snapshot"]["conversation_ended"] is True
+        assert r3["state_snapshot"]["end_reason"] == "max_tentativas_auth"
+        assert "3 tentativas" in r3["resposta"]
+        # Na 3ª falha encerrou imediatamente em tools_triagem -> END sem chamar o LLM novamente!
+        assert fake_llm.call_index == 5
+
+        # Verifica que o prompt de triagem em estado bloqueado não pede CPF novamente
+        p_bloqueado = build_triage_system_prompt(r3["state_snapshot"])
+        assert "NÃO solicite CPF" in p_bloqueado
+        assert "Solicite o CPF e a data de nascimento para continuar" not in p_bloqueado
+
+    def test_handoff_automatico_entrevista_para_credito_sem_transferir_atendimento_explicito(
+        self, temp_data_dir: Path
+    ) -> None:
+        """
+        Mesmo quando o LLM em `agente_entrevista` chama APENAS `processar_entrevista_score`
+        (esquecendo de chamar `transferir_atendimento`), o grafo redireciona deterministicamente
+        para `agente_credito` no mesmo turno!
+        """
+        scripted_responses = [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_auth_only",
+                        "name": "autenticar_cliente",
+                        "args": {"cpf_bruto": "12345678901", "data_nascimento_bruta": "1990-05-15"},
+                    },
+                    {
+                        "id": "call_go_int",
+                        "name": "transferir_atendimento",
+                        "args": {
+                            "destino": "entrevista",
+                            "contexto_resumo": "Entrevista",
+                            "valor_limite_pendente": 4500.0,
+                        },
+                    },
+                ],
+            ),
+            AIMessage(content="Informe seus dados financeiros."),
+            # Turno 2: LLM chama APENAS processar_entrevista_score (mesmo enviando strings monetárias!)
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_score_only",
+                        "name": "processar_entrevista_score",
+                        "args": {
+                            "renda_mensal": "R$ 8.000,00",
+                            "tipo_emprego": "CLT",
+                            "despesas_fixas": "R$ 2.000,00",
+                            "num_dependentes": 1.0,
+                            "tem_dividas": "nao",
+                        },
+                    }
+                ],
+            ),
+            # O grafo deve ter desviado deterministicamente para agente_credito!
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_credit_reapprove",
+                        "name": "solicitar_aumento_limite",
+                        "args": {"novo_limite_solicitado": "R$ 4.500,00"},
+                    }
+                ],
+            ),
+            AIMessage(content="Seu novo limite de R$ 4.500,00 foi aprovado após atualizar seu perfil!"),
+        ]
+
+        fake_llm = ScriptedToolChatModel(responses=scripted_responses)
+        graph = build_graph(llm=fake_llm)
+        tid = "sessao-auto-handoff-entrevista"
+
+        processar_mensagem_usuario(graph, tid, "CPF 12345678901 nasc 15/05/1990")
+        out2 = processar_mensagem_usuario(graph, tid, "8000 CLT, 2000 despesas, 1 dep, sem dívidas")
+
+        assert out2["erro"] is None
+        assert "R$ 4.500,00 foi aprovado" in out2["resposta"]
+        assert out2["state_snapshot"]["active_agent"] == "credito"
+        assert out2["state_snapshot"]["cliente"]["limite_atual"] == 4500.00
+        # Após aprovar, last_handoff_reason transiente é limpo
+        assert out2["state_snapshot"]["last_handoff_reason"] is None
+
+    def test_bloqueio_tool_fora_de_escopo_argumentos_invalidos_e_recusa_entrevista(self) -> None:
+        """
+        Valida:
+        1. Tentativa de chamar `consultar_cotacao_moeda` na Triagem (fora do escopo) é bloqueada
+           com `TOOL_FORA_DE_ESCOPO`.
+        2. Argumento extra alucinado pelo LLM retorna `ARGUMENTOS_INVALIDOS` sem derrubar o grafo.
+        3. Fluxo de recusa da entrevista pós-rejeição de limite mantém conversa fluindo ou encerra cordialmente.
+        """
+        scripted_responses = [
+            # Turno 1: LLM alucina tool fora de escopo na Triagem + argumento inválido em seguida
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_illegal_fx",
+                        "name": "consultar_cotacao_moeda",
+                        "args": {"codigo_ou_nome_moeda": "USD"},
+                    }
+                ],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_bad_kwarg",
+                        "name": "autenticar_cliente",
+                        "args": {
+                            "cpf_bruto": "12345678901",
+                            "data_nascimento_bruta": "15/05/1990",
+                            "parametro_inexistente": True,
+                        },
+                    }
+                ],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_valid_auth",
+                        "name": "autenticar_cliente",
+                        "args": {"cpf_bruto": "12345678901", "data_nascimento_bruta": "15/05/1990"},
+                    },
+                    {
+                        "id": "call_to_cred",
+                        "name": "transferir_atendimento",
+                        "args": {"destino": "credito", "contexto_resumo": "Pediu 4500"},
+                    },
+                ],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_rej",
+                        "name": "solicitar_aumento_limite",
+                        "args": {"novo_limite_solicitado": 4500.0},
+                    }
+                ],
+            ),
+            AIMessage(
+                content="Não foi possível aprovar R$ 4.500,00 agora. Deseja fazer a entrevista de crédito?"
+            ),
+            # Turno 2: Cliente recusa a entrevista e pede para encerrar
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call_end_refusal",
+                        "name": "encerrar_atendimento",
+                        "args": {
+                            "motivo": "recusa_entrevista_encerramento",
+                            "mensagem_despedida": "Sem problemas! Quando quiser atualizar seus dados, estaremos à disposição.",
+                        },
+                    }
+                ],
+            ),
+        ]
+
+        fake_llm = ScriptedToolChatModel(responses=scripted_responses)
+        graph = build_graph(llm=fake_llm)
+        tid = "sessao-escopo-e-recusa"
+
+        # Verifica também que as arestas de saída dos nós tools_* estão tipadas na topologia compilada
+        compiled_edges = {(e.source, e.target) for e in graph.get_graph().edges}
+        assert ("tools_triagem", "agente_credito") in compiled_edges
+        assert ("tools_entrevista", "agente_credito") in compiled_edges
+
+        t1 = processar_mensagem_usuario(
+            graph, tid, "Quero dólar e limite 4500, CPF 12345678901 nasc 15/05/1990"
+        )
+        assert t1["erro"] is None
+        assert "entrevista de crédito" in t1["resposta"]
+        assert t1["state_snapshot"]["active_agent"] == "credito"
+
+        t2 = processar_mensagem_usuario(
+            graph, tid, "Prefiro não fazer a entrevista agora, pode encerrar."
+        )
+        assert t2["erro"] is None
+        assert "Sem problemas" in t2["resposta"]
+        assert t2["state_snapshot"]["conversation_ended"] is True

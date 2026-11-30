@@ -158,7 +158,7 @@ $$\text{score} = \text{clamp}_{[0, 1000]}\left(\text{round}\left(\left(\frac{\te
 | Componente | Tecnologia Escolhida | Justificativa Técnica |
 | :--- | :--- | :--- |
 | **Orquestração Multiagente** | **LangGraph (`StateGraph` + `Command` + `MemorySaver`)** | Permite modelar máquinas de estado conversacionais com controle determinístico sobre roteamento intra-turno (`Command(goto=...)`), barreira de autenticação no `entry_router` e memória isolada por `thread_id`. |
-| **LLM & Abstração** | **Google Gemini (`gemini-2.5-flash`) + Suporte Groq/OpenAI** | O Gemini 2.5 Flash oferece excelente aderência a *tool calling* e baixa latência em português. A fábrica `llm_factory.py` permite chavear para Groq (`llama-3.3-70b-versatile`) ou OpenAI (`gpt-4o-mini`) via `.env` sem alterar uma linha de código. |
+| **LLM & Abstração** | **Google Gemini (`gemini-3.5-flash-lite`) + Suporte Groq/OpenAI** | O Gemini Flash oferece excelente aderência a *tool calling* e baixa latência em português. A fábrica `llm_factory.py` respeita qualquer modelo configurado em `LLM_MODEL` e permite chavear para Groq (`llama-3.3-70b-versatile`) ou OpenAI (`gpt-4o-mini`) via `.env` sem alterar código. |
 | **Validação e Contratos** | **Pydantic v2 + `pydantic-settings`** | Garante tipagem forte em todas as entidades de domínio (`Cliente`, `FaixaScore`, `SolicitacaoAumentoLimite`, `CotacaoMoeda`) e carregamento seguro de variáveis de ambiente. |
 | **Persistência Concorrente** | **`csv` nativo + `filelock` + `os.replace`** | Elimina dependências pesadas de banco de dados mantendo conformidade com o requisito de arquivos CSV, enquanto previne corrupção de dados em acessos simultâneos. |
 | **Integração de Câmbio** | **`httpx` + `tenacity` + `cachetools` (AwesomeAPI + Frankfurter)** | Duas APIs REST financeiras gratuitas e sem necessidade de chave (primária + fallback automático), evitando a latência e imprecisão de fazer *scraping* de buscas web para cotações. |
@@ -176,7 +176,7 @@ $$\text{score} = \text{clamp}_{[0, 1000]}\left(\text{round}\left(\left(\frac{\te
 
 ```bash
 # 1. Clone o repositório e acesse a pasta do projeto
-git clone <URL_DO_REPOSITORIO>
+git clone https://github.com/WandersonFontes/desafio_omie.git
 cd desafio_omie
 
 # 2. Crie e ative o ambiente virtual Python (.venv)
@@ -194,7 +194,7 @@ Edite o arquivo `.env` e preencha sua chave de API (ou cole-a diretamente na bar
 
 ```ini
 LLM_PROVIDER=gemini
-LLM_MODEL=gemini-3.8-flash
+LLM_MODEL=gemini-3.5-flash-lite
 LLM_TEMPERATURE=0.1
 
 GOOGLE_API_KEY=sua_chave_gemini_aqui
@@ -211,7 +211,7 @@ O navegador abrirá automaticamente em `http://localhost:8501`.
 
 ### 6.4 Executando a Suíte Automatizada de Testes e Linter
 
-A suíte conta com **110 testes automatizados** (unitários e de integração do grafo/tools) que executam 100% offline em menos de 4 segundos utilizando fixtures isoladas em `tmp_path` e mocks HTTP (`respx`), sem modificar os arquivos reais da pasta `data/`:
+A suíte conta com **118 testes automatizados** (unitários e de integração do grafo/tools) que executam 100% offline utilizando fixtures isoladas em `tmp_path` e mocks HTTP (`respx`), sem modificar os arquivos reais da pasta `data/`:
 
 ```bash
 # Executar todos os testes (unitários + integração)
@@ -243,7 +243,7 @@ Copie e envie as mensagens abaixo no chat para validar todos os requisitos do de
 1. **Você:** `Oi, quero aumentar meu limite de crédito para R$ 4.500,00.`
    - *Comportamento esperado:* O assistente acolhe o pedido e solicita CPF e data de nascimento antes de prosseguir (Barreira de Autenticação).
 2. **Você:** `Meu CPF é 123.456.789-01 e nasci em 15/05/1991.` *(Data errada propositalmente)*
-   - *Comportamento esperado:* Informa educadamente que os dados não conferem e que restam 2 tentativas.
+   - *Comportamento esperado:* Informa educadamente que os dados não conferem e que restam 2 tentativas *(nota: erros puramente sintáticos de digitação, como CPF sem 11 dígitos ou data inexistente como `31/02`, apenas orientam a correção do formato sem consumir as 3 tentativas de segurança; credenciais não localizadas em `clientes.csv` consomem tentativa e encerram na 3ª falha consecutiva)*.
 3. **Você:** `Desculpe, nasci em 15/05/1990, CPF 123.456.789-01.`
    - *Comportamento esperado (Handoff invisível Triagem → Crédito no mesmo turno):* Autentica Ana Beatriz, analisa imediatamente o pedido de R$ 4.500,00, grava `'rejeitado'` em `data/solicitacoes_aumento_limite.csv` (pois o score 420 permite até R$ 2.500,00) e oferece uma atualização financeira rápida (entrevista de crédito).
 4. **Você:** `Sim, quero fazer a atualização financeira!`

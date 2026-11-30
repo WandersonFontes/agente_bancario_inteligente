@@ -790,7 +790,7 @@ banco-agil-agent/
 ```ini
 # Provedor de LLM: "gemini" (padrão recomendado), "groq" ou "openai"
 LLM_PROVIDER=gemini
-LLM_MODEL=gemini-2.5-flash
+LLM_MODEL=gemini-3.5-flash-lite
 LLM_TEMPERATURE=0.1
 
 # Chaves de API (preencha a chave correspondente ao provedor escolhido)

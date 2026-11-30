@@ -1,29 +1,30 @@
 """Ferramentas determinísticas do Agente de Crédito (consulta e solicitação de aumento de limite)."""
 
+import csv
 import json
 from typing import Annotated, Any
 
+from filelock import Timeout
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import InjectedToolCallId, tool
 from langgraph.prebuilt import InjectedState
 from langgraph.types import Command
+from pydantic import ValidationError as PydanticValidationError
 
 from src.config.logger import logger
-from src.domain.credit_policy import avaliar_solicitacao_limite
 from src.domain.models import RegraNegocioError, ValidationError
-from src.infrastructure.csv_repository import CSVRepository
+from src.domain.validators import formatar_brl, parse_valor_monetario
+from src.infrastructure.csv_repository import (
+    ClienteNaoEncontradoError,
+    CSVRepository,
+    CSVRepositoryError,
+)
+from src.tools.common_tools import build_csv_error_command
 
 
 def _get_repository() -> CSVRepository:
     """Instancia o repositório CSV com as configurações vigentes."""
     return CSVRepository()
-
-
-def _formatar_brl(valor: float) -> str:
-    """Formata um float em moeda brasileira (ex.: R$ 2.500,00)."""
-    texto = f"{valor:,.2f}"
-    texto = texto.replace(",", "_").replace(".", ",").replace("_", ".")
-    return f"R$ {texto}"
 
 
 @tool
@@ -59,26 +60,41 @@ def consultar_limite_credito(
         )
 
     repo = _get_repository()
-    cliente = repo.buscar_cliente(cpf)
-    if cliente is None:
-        payload = {
-            "sucesso": False,
-            "erro": "CLIENTE_NAO_ENCONTRADO",
-            "mensagem": "Não foi possível localizar o cadastro atualizado do cliente.",
-        }
-        return Command(
-            update={
-                "messages": [
-                    ToolMessage(
-                        content=json.dumps(payload, ensure_ascii=False),
-                        tool_call_id=tool_call_id,
-                        name="consultar_limite_credito",
-                    )
-                ]
+    try:
+        cliente = repo.buscar_cliente(cpf)
+        if cliente is None:
+            payload = {
+                "sucesso": False,
+                "erro": "CLIENTE_NAO_ENCONTRADO",
+                "mensagem": "Não foi possível localizar o cadastro atualizado do cliente.",
             }
+            return Command(
+                update={
+                    "messages": [
+                        ToolMessage(
+                            content=json.dumps(payload, ensure_ascii=False),
+                            tool_call_id=tool_call_id,
+                            name="consultar_limite_credito",
+                        )
+                    ]
+                }
+            )
+        teto_atual = repo.buscar_teto_por_score(cliente.score)
+    except (
+        FileNotFoundError,
+        Timeout,
+        CSVRepositoryError,
+        csv.Error,
+        PydanticValidationError,
+        ValueError,
+        KeyError,
+    ) as exc:
+        return build_csv_error_command(
+            exc=exc,
+            tool_name="consultar_limite_credito",
+            tool_call_id=tool_call_id,
         )
 
-    teto_atual = repo.buscar_teto_por_score(cliente.score)
     cliente_atualizado_dict = {
         "cpf": cliente.cpf,
         "nome": cliente.nome,
@@ -91,7 +107,7 @@ def consultar_limite_credito(
         "cpf": cliente.cpf,
         "nome": cliente.nome,
         "limite_atual": cliente.limite_atual,
-        "limite_formatado": _formatar_brl(cliente.limite_atual),
+        "limite_formatado": formatar_brl(cliente.limite_atual),
         "teto_disponivel_score": teto_atual,
         "pending_limit_request": current_state.get("pending_limit_request"),
     }
@@ -148,9 +164,33 @@ def solicitar_aumento_limite(
             }
         )
 
+    try:
+        valor_solicitado = parse_valor_monetario(novo_limite_solicitado)
+    except ValidationError as exc:
+        payload = {
+            "sucesso_operacao": False,
+            "erro_validacao": str(exc),
+            "status_pedido": None,
+        }
+        return Command(
+            update={
+                "messages": [
+                    ToolMessage(
+                        content=json.dumps(payload, ensure_ascii=False),
+                        tool_call_id=tool_call_id,
+                        name="solicitar_aumento_limite",
+                    )
+                ]
+            }
+        )
+
     repo = _get_repository()
-    cliente = repo.buscar_cliente(cpf)
-    if cliente is None:
+    try:
+        avaliacao, solicitacao_final, cliente_final = repo.processar_solicitacao_aumento(
+            cpf=cpf,
+            novo_limite_solicitado=valor_solicitado,
+        )
+    except ClienteNaoEncontradoError:
         payload = {
             "sucesso_operacao": False,
             "erro_validacao": "Cadastro do cliente não encontrado na base.",
@@ -167,23 +207,14 @@ def solicitar_aumento_limite(
                 ]
             }
         )
-
-    teto_faixa = repo.buscar_teto_por_score(cliente.score)
-
-    # 1. Valida se o novo limite é estritamente superior ao limite atual antes de gravar no CSV
-    try:
-        avaliacao = avaliar_solicitacao_limite(
-            cliente=cliente,
-            novo_limite_solicitado=float(novo_limite_solicitado),
-            teto_faixa=teto_faixa,
-        )
     except (RegraNegocioError, ValidationError) as exc:
+        limite_ant = float(cliente_state.get("limite_atual", 0.0))
         payload = {
             "sucesso_operacao": False,
             "erro_validacao": str(exc),
             "status_pedido": None,
-            "limite_anterior": cliente.limite_atual,
-            "novo_limite": float(novo_limite_solicitado),
+            "limite_anterior": limite_ant,
+            "novo_limite": valor_solicitado,
         }
         logger.info(
             f"Solicitação de aumento inválida para CPF {cpf}: {exc}",
@@ -200,47 +231,52 @@ def solicitar_aumento_limite(
                 ]
             }
         )
+    except (
+        FileNotFoundError,
+        Timeout,
+        CSVRepositoryError,
+        csv.Error,
+        PydanticValidationError,
+        ValueError,
+        KeyError,
+    ) as exc:
+        return build_csv_error_command(
+            exc=exc,
+            tool_name="solicitar_aumento_limite",
+            tool_call_id=tool_call_id,
+            extra_payload={
+                "sucesso_operacao": False,
+                "erro_validacao": None,
+                "status_pedido": None,
+            },
+        )
 
-    # 2. Cria o registro inicialmente como 'pendente' em solicitacoes_aumento_limite.csv
-    solicitacao_pendente = repo.criar_solicitacao_pendente(
-        cpf_cliente=cliente.cpf,
-        limite_atual=cliente.limite_atual,
-        novo_limite_solicitado=float(novo_limite_solicitado),
-    )
+    cliente_dict = {
+        "cpf": cliente_final.cpf,
+        "nome": cliente_final.nome,
+        "data_nascimento": cliente_final.data_nascimento,
+        "score_atual": cliente_final.score,
+        "limite_atual": cliente_final.limite_atual,
+    }
 
-    # 3. Atualiza o status da solicitação para 'aprovado' ou 'rejeitado'
-    solicitacao_final = repo.atualizar_status_solicitacao(
-        cpf_cliente=cliente.cpf,
-        data_hora_solicitacao=solicitacao_pendente.data_hora_solicitacao,
-        novo_status=avaliacao.status,
-    )
-
-    # 4. Se aprovado, atualiza também o limite_atual do cliente em clientes.csv e limpa pending_limit_request
     if avaliacao.status == "aprovado":
-        cliente_pos = repo.atualizar_limite(cliente.cpf, float(novo_limite_solicitado))
-        cliente_dict = {
-            "cpf": cliente_pos.cpf,
-            "nome": cliente_pos.nome,
-            "data_nascimento": cliente_pos.data_nascimento,
-            "score_atual": cliente_pos.score,
-            "limite_atual": cliente_pos.limite_atual,
-        }
         payload = {
             "sucesso_operacao": True,
             "erro_validacao": None,
             "status_pedido": "aprovado",
-            "limite_anterior": cliente.limite_atual,
-            "novo_limite": cliente_pos.limite_atual,
-            "novo_limite_formatado": _formatar_brl(cliente_pos.limite_atual),
+            "limite_anterior": avaliacao.limite_atual,
+            "novo_limite": cliente_final.limite_atual,
+            "novo_limite_formatado": formatar_brl(cliente_final.limite_atual),
             "protocolo_timestamp": solicitacao_final.data_hora_solicitacao,
             "mensagem": (
-                f"Aumento de limite para {_formatar_brl(cliente_pos.limite_atual)} APROVADO e já ativo!"
+                f"Aumento de limite para {formatar_brl(cliente_final.limite_atual)} APROVADO e já ativo!"
             ),
         }
         return Command(
             update={
                 "cliente": cliente_dict,
                 "pending_limit_request": None,
+                "last_handoff_reason": None,
                 "messages": [
                     ToolMessage(
                         content=json.dumps(payload, ensure_ascii=False),
@@ -251,38 +287,32 @@ def solicitar_aumento_limite(
             }
         )
 
-    # 5. Se rejeitado, preserva o valor solicitado em pending_limit_request e orienta oferta da entrevista
-    cliente_dict = {
-        "cpf": cliente.cpf,
-        "nome": cliente.nome,
-        "data_nascimento": cliente.data_nascimento,
-        "score_atual": cliente.score,
-        "limite_atual": cliente.limite_atual,
-    }
     payload = {
         "sucesso_operacao": True,
         "erro_validacao": None,
         "status_pedido": "rejeitado",
-        "limite_anterior": cliente.limite_atual,
-        "novo_limite": float(novo_limite_solicitado),
-        "teto_permitido_atual": teto_faixa,
+        "limite_anterior": avaliacao.limite_atual,
+        "novo_limite": valor_solicitado,
+        "teto_permitido_atual": avaliacao.limite_maximo_faixa,
         "protocolo_timestamp": solicitacao_final.data_hora_solicitacao,
         "mensagem": (
-            f"Solicitação de aumento para {_formatar_brl(float(novo_limite_solicitado))} REJEITADA "
+            f"Solicitação de aumento para {formatar_brl(valor_solicitado)} REJEITADA "
             f"com o perfil atual. Ofereça imediatamente ao cliente realizar uma rápida atualização "
             "financeira (entrevista de crédito) para reavaliar seu score."
         ),
     }
-    return Command(
-        update={
-            "cliente": cliente_dict,
-            "pending_limit_request": float(novo_limite_solicitado),
-            "messages": [
-                ToolMessage(
-                    content=json.dumps(payload, ensure_ascii=False),
-                    tool_call_id=tool_call_id,
-                    name="solicitar_aumento_limite",
-                )
-            ],
-        }
-    )
+    rejection_updates: dict[str, Any] = {
+        "cliente": cliente_dict,
+        "pending_limit_request": valor_solicitado,
+        "messages": [
+            ToolMessage(
+                content=json.dumps(payload, ensure_ascii=False),
+                tool_call_id=tool_call_id,
+                name="solicitar_aumento_limite",
+            )
+        ],
+    }
+    if current_state.get("last_handoff_reason") == "retorno_entrevista":
+        rejection_updates["last_handoff_reason"] = "reanalise_pos_entrevista_concluida"
+
+    return Command(update=rejection_updates)

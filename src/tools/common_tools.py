@@ -1,16 +1,81 @@
-"""Ferramentas globais compartilhadas pelos agentes (transferência implícita e encerramento)."""
+"""Ferramentas globais compartilhadas pelos agentes (transferência implícita, encerramento e erros CSV)."""
 
 import json
 from typing import Annotated, Any, Literal
 
+from filelock import Timeout
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import InjectedToolCallId, tool
 from langgraph.prebuilt import InjectedState
 from langgraph.types import Command
 
 from src.config.logger import logger
+from src.domain.models import ValidationError
+from src.domain.validators import parse_valor_monetario
 
 MAX_HANDOFF_HOPS = 4
+
+
+def build_csv_error_command(
+    exc: Exception,
+    tool_name: str,
+    tool_call_id: str,
+    extra_payload: dict[str, Any] | None = None,
+) -> Command:
+    """
+    Constrói um `Command` padronizado com `ToolMessage` amigável para falhas de I/O,
+    timeout de `FileLock` ou corrupção estrutural nos arquivos CSV.
+    """
+    if isinstance(exc, FileNotFoundError):
+        code = "ERR_CSV_MISSING"
+        msg = (
+            "Estamos enfrentando uma indisponibilidade momentânea em nossa base cadastral. "
+            "Por favor, tente novamente em alguns instantes."
+        )
+        logger.critical(
+            f"Arquivo CSV ausente ao executar {tool_name}: {exc}",
+            extra={"event": "csv_missing", "details": {"tool": tool_name, "error": str(exc)}},
+        )
+    elif isinstance(exc, Timeout):
+        code = "ERR_FILE_LOCK_TIMEOUT"
+        msg = (
+            "O sistema está processando muitas solicitações simultâneas no momento. "
+            "Poderia confirmar novamente em instantes?"
+        )
+        logger.warning(
+            f"Timeout de FileLock ao executar {tool_name}: {exc}",
+            extra={"event": "csv_lock_timeout", "details": {"tool": tool_name, "error": str(exc)}},
+        )
+    else:
+        code = "ERR_CSV_CORRUPT"
+        msg = (
+            "Não foi possível consultar ou atualizar seus dados devido a uma falha técnica interna. "
+            "Tente novamente em alguns instantes."
+        )
+        logger.error(
+            f"Erro de leitura/integridade CSV ao executar {tool_name}: {exc}",
+            extra={"event": "csv_corrupt_or_io", "details": {"tool": tool_name, "error": str(exc)}},
+        )
+
+    payload: dict[str, Any] = {
+        "sucesso": False,
+        "erro_tecnico": code,
+        "mensagem": msg,
+    }
+    if extra_payload:
+        payload.update(extra_payload)
+
+    return Command(
+        update={
+            "messages": [
+                ToolMessage(
+                    content=json.dumps(payload, ensure_ascii=False),
+                    tool_call_id=tool_call_id,
+                    name=tool_name,
+                )
+            ]
+        }
+    )
 
 
 @tool
@@ -106,10 +171,15 @@ def transferir_atendimento(
             }
         )
 
+    parsed_pending: float | None = None
+    if valor_limite_pendente is not None:
+        try:
+            parsed_pending = parse_valor_monetario(valor_limite_pendente)
+        except ValidationError:
+            parsed_pending = None
+
     pending_limit = (
-        valor_limite_pendente
-        if valor_limite_pendente is not None
-        else current_state.get("pending_limit_request")
+        parsed_pending if parsed_pending is not None else current_state.get("pending_limit_request")
     )
 
     payload = {
@@ -131,8 +201,8 @@ def transferir_atendimento(
             )
         ],
     }
-    if valor_limite_pendente is not None:
-        update_dict["pending_limit_request"] = float(valor_limite_pendente)
+    if parsed_pending is not None:
+        update_dict["pending_limit_request"] = parsed_pending
 
     logger.info(
         f"Redirecionamento implícito para agente_{destino} (motivo: {contexto_resumo}).",
