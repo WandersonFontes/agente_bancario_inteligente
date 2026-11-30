@@ -155,16 +155,26 @@ def processar_entrevista_score(
         "limite_atual": cliente_atualizado.limite_atual,
     }
 
+    pending_limit = current_state.get("pending_limit_request")
+    if pending_limit is not None:
+        mensagem_interna = (
+            f"Score atualizado com sucesso de {score_anterior} para {novo_score}. "
+            "Retornando para reavaliação automática do pedido pendente de aumento de limite."
+        )
+    else:
+        mensagem_interna = (
+            f"Perfil financeiro e score atualizados com sucesso (de {score_anterior} para {novo_score}). "
+            "Não há pedido de aumento de limite pendente: confirme ao cliente que o perfil financeiro "
+            "foi atualizado com sucesso e pergunte se deseja solicitar aumento de limite ou outra ajuda."
+        )
+
     payload = {
         "sucesso": True,
         "score_anterior": score_anterior,
         "novo_score": novo_score,
         "novo_teto_faixa": novo_teto,
-        "pending_limit_request": current_state.get("pending_limit_request"),
-        "mensagem_interna": (
-            f"Score atualizado com sucesso de {score_anterior} para {novo_score}. "
-            "Retornando para reavaliação do limite de crédito."
-        ),
+        "pending_limit_request": pending_limit,
+        "mensagem_interna": mensagem_interna,
     }
 
     logger.info(
