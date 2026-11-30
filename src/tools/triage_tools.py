@@ -1,17 +1,21 @@
 """Ferramentas exclusivas do Agente de Triagem (autenticação segura com regra de 3 tentativas)."""
 
+import csv
 import json
 from typing import Annotated, Any
 
+from filelock import Timeout
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import InjectedToolCallId, tool
 from langgraph.prebuilt import InjectedState
 from langgraph.types import Command
+from pydantic import ValidationError as PydanticValidationError
 
 from src.config.logger import logger
 from src.domain.models import ValidationError
 from src.domain.validators import normalizar_e_validar_entradas
-from src.infrastructure.csv_repository import CSVRepository
+from src.infrastructure.csv_repository import CSVRepository, CSVRepositoryError
+from src.tools.common_tools import build_csv_error_command
 
 MAX_AUTH_ATTEMPTS = 3
 
@@ -43,6 +47,37 @@ def autenticar_cliente(
     """
     current_state = state or {}
     tentativas_atuais = int(current_state.get("auth_attempts", 0))
+
+    # 0. Guarda determinística: bloqueia reexecução se a sessão já estiver encerrada ou bloqueada
+    if bool(current_state.get("conversation_ended", False)) or tentativas_atuais >= MAX_AUTH_ATTEMPTS:
+        end_reason = str(current_state.get("end_reason") or "max_tentativas_auth")
+        payload = {
+            "sucesso": False,
+            "erro_formato": False,
+            "mensagem": (
+                "Atendimento já encerrado por limite de tentativas de segurança. "
+                "Não solicite novos dados ao cliente."
+            ),
+            "tentativas_usadas": max(tentativas_atuais, MAX_AUTH_ATTEMPTS),
+            "tentativas_restantes": 0,
+            "bloqueado": True,
+            "cliente": None,
+        }
+        return Command(
+            update={
+                "is_authenticated": False,
+                "auth_attempts": max(tentativas_atuais, MAX_AUTH_ATTEMPTS),
+                "conversation_ended": True,
+                "end_reason": end_reason,
+                "messages": [
+                    ToolMessage(
+                        content=json.dumps(payload, ensure_ascii=False),
+                        tool_call_id=tool_call_id,
+                        name="autenticar_cliente",
+                    )
+                ],
+            }
+        )
 
     # 1. Validação sintática (não consome tentativas de autenticação)
     try:
@@ -81,31 +116,26 @@ def autenticar_cliente(
     repo = _get_repository()
     try:
         cliente = repo.autenticar(cpf_limpo, dob_iso)
-    except FileNotFoundError:
-        payload = {
-            "sucesso": False,
-            "erro_formato": False,
-            "erro_tecnico": "ERR_CSV_MISSING",
-            "mensagem": (
-                "Estamos enfrentando uma indisponibilidade momentânea em nossa base cadastral. "
-                "Por favor, tente novamente em alguns instantes."
-            ),
-            "tentativas_usadas": tentativas_atuais,
-            "tentativas_restantes": max(0, MAX_AUTH_ATTEMPTS - tentativas_atuais),
-            "bloqueado": False,
-            "cliente": None,
-        }
-        logger.critical("Arquivo clientes.csv não encontrado durante autenticação.")
-        return Command(
-            update={
-                "messages": [
-                    ToolMessage(
-                        content=json.dumps(payload, ensure_ascii=False),
-                        tool_call_id=tool_call_id,
-                        name="autenticar_cliente",
-                    )
-                ]
-            }
+    except (
+        FileNotFoundError,
+        Timeout,
+        CSVRepositoryError,
+        csv.Error,
+        PydanticValidationError,
+        ValueError,
+        KeyError,
+    ) as exc:
+        return build_csv_error_command(
+            exc=exc,
+            tool_name="autenticar_cliente",
+            tool_call_id=tool_call_id,
+            extra_payload={
+                "erro_formato": False,
+                "tentativas_usadas": tentativas_atuais,
+                "tentativas_restantes": max(0, MAX_AUTH_ATTEMPTS - tentativas_atuais),
+                "bloqueado": False,
+                "cliente": None,
+            },
         )
 
     if cliente is not None:

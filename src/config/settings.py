@@ -36,21 +36,6 @@ class Settings(BaseSettings):
     fx_timeout_seconds: float = Field(default=4.0, gt=0.0)
     fx_cache_ttl_seconds: int = Field(default=60, gt=0)
 
-    @property
-    def clientes_csv_path(self) -> Path:
-        """Caminho para o arquivo clientes.csv."""
-        return self.data_dir / "clientes.csv"
-
-    @property
-    def score_limite_csv_path(self) -> Path:
-        """Caminho para o arquivo score_limite.csv."""
-        return self.data_dir / "score_limite.csv"
-
-    @property
-    def solicitacoes_csv_path(self) -> Path:
-        """Caminho para o arquivo solicitacoes_aumento_limite.csv."""
-        return self.data_dir / "solicitacoes_aumento_limite.csv"
-
 
 def get_settings() -> Settings:
     """Retorna uma instância de Settings."""

@@ -9,10 +9,11 @@ from filelock import FileLock
 
 from src.config.logger import logger
 from src.config.settings import settings
-from src.domain.credit_policy import encontrar_faixa_por_score
+from src.domain.credit_policy import avaliar_solicitacao_limite, encontrar_faixa_por_score
 from src.domain.models import (
     Cliente,
     FaixaScore,
+    ResultadoAvaliacaoCredito,
     SolicitacaoAumentoLimite,
     StatusPedido,
     ValidationError,
@@ -27,6 +28,45 @@ _SOLICITACOES_FIELDNAMES = [
     "limite_atual",
     "novo_limite_solicitado",
     "status_pedido",
+]
+
+_DEMO_CLIENTES_SEED: list[dict[str, str]] = [
+    {
+        "cpf": "12345678901",
+        "nome": "Ana Beatriz Souza",
+        "data_nascimento": "1990-05-15",
+        "score": "420",
+        "limite_atual": "2000.00",
+    },
+    {
+        "cpf": "23456789012",
+        "nome": "Bruno Henrique Lima",
+        "data_nascimento": "1985-10-20",
+        "score": "760",
+        "limite_atual": "7500.00",
+    },
+    {
+        "cpf": "34567890123",
+        "nome": "Carla Mendes Rocha",
+        "data_nascimento": "1995-01-08",
+        "score": "250",
+        "limite_atual": "800.00",
+    },
+    {
+        "cpf": "01928374650",
+        "nome": "Diego Alves Ferreira",
+        "data_nascimento": "1978-12-30",
+        "score": "890",
+        "limite_atual": "15000.00",
+    },
+]
+
+_DEMO_SCORE_LIMITE_SEED: list[dict[str, str]] = [
+    {"score_minimo": "0", "score_maximo": "299", "limite_maximo_permitido": "1000.00"},
+    {"score_minimo": "300", "score_maximo": "499", "limite_maximo_permitido": "2500.00"},
+    {"score_minimo": "500", "score_maximo": "699", "limite_maximo_permitido": "5000.00"},
+    {"score_minimo": "700", "score_maximo": "849", "limite_maximo_permitido": "12000.00"},
+    {"score_minimo": "850", "score_maximo": "1000", "limite_maximo_permitido": "30000.00"},
 ]
 
 # Timezone padrão de Brasília (UTC-3)
@@ -168,7 +208,11 @@ class CSVRepository:
             ClienteNaoEncontradoError: Se o CPF não existir na base.
         """
         cpf_limpo = validar_e_normalizar_cpf(cpf)
-        if isinstance(novo_score, bool) or not isinstance(novo_score, int) or not (0 <= novo_score <= 1000):
+        if (
+            isinstance(novo_score, bool)
+            or not isinstance(novo_score, int)
+            or not (0 <= novo_score <= 1000)
+        ):
             raise ValidationError("O novo score deve ser um número inteiro entre 0 e 1000.")
 
         lock = self._get_lock(self.clientes_path)
@@ -377,6 +421,149 @@ class CSVRepository:
             )
 
         return solicitacao_atualizada
+
+    def listar_clientes(self) -> list[Cliente]:
+        """Retorna todos os clientes cadastrados em `clientes.csv` sob FileLock."""
+        lock = self._get_lock(self.clientes_path)
+        with lock:
+            rows = self._read_rows_unlocked(self.clientes_path)
+        return [self._row_to_cliente(row) for row in rows]
+
+    def restaurar_dados_demonstracao(self) -> None:
+        """
+        Restaura atomicamente os 3 arquivos CSV para o estado canônico de demonstração
+        sob locks ordenados (`clientes` -> `score_limite` -> `solicitacoes`).
+        """
+        lock_clientes = self._get_lock(self.clientes_path)
+        lock_scores = self._get_lock(self.score_limite_path)
+        lock_solicitacoes = self._get_lock(self.solicitacoes_path)
+
+        with lock_clientes, lock_scores, lock_solicitacoes:
+            self._write_rows_atomic_unlocked(
+                self.clientes_path,
+                _CLIENTES_FIELDNAMES,
+                [dict(r) for r in _DEMO_CLIENTES_SEED],
+            )
+            self._write_rows_atomic_unlocked(
+                self.score_limite_path,
+                _SCORE_LIMITE_FIELDNAMES,
+                [dict(r) for r in _DEMO_SCORE_LIMITE_SEED],
+            )
+            self._write_rows_atomic_unlocked(
+                self.solicitacoes_path,
+                _SOLICITACOES_FIELDNAMES,
+                [],
+            )
+
+        logger.info("Dados de demonstração dos arquivos CSV restaurados para o estado inicial.")
+
+    def processar_solicitacao_aumento(
+        self,
+        cpf: str,
+        novo_limite_solicitado: float,
+        data_hora_solicitacao: str | None = None,
+    ) -> tuple[ResultadoAvaliacaoCredito, SolicitacaoAumentoLimite, Cliente]:
+        """
+        Executa de forma coesa e atômica sob locks ordenados (`clientes` -> `score_limite` -> `solicitacoes`):
+        1. Busca o cliente atualizado e a faixa de teto correspondente ao seu score.
+        2. Valida e avalia a elegibilidade do `novo_limite_solicitado` (sem sujar o CSV se inválido).
+        3. Cria formalmente a solicitação como `'pendente'` e a transiciona para `'aprovado'` ou `'rejeitado'`.
+        4. Caso `'aprovado'`, atualiza imediatamente o `limite_atual` em `clientes.csv` na mesma transação.
+        """
+        cpf_limpo = validar_e_normalizar_cpf(cpf)
+        lock_clientes = self._get_lock(self.clientes_path)
+        lock_scores = self._get_lock(self.score_limite_path)
+        lock_solicitacoes = self._get_lock(self.solicitacoes_path)
+
+        with lock_clientes, lock_scores, lock_solicitacoes:
+            clientes_rows = self._read_rows_unlocked(self.clientes_path)
+            cliente_atual: Cliente | None = None
+            cliente_idx: int | None = None
+            for idx, row in enumerate(clientes_rows):
+                if str(row.get("cpf", "")).strip() == cpf_limpo:
+                    cliente_atual = self._row_to_cliente(row)
+                    cliente_idx = idx
+                    break
+
+            if cliente_atual is None or cliente_idx is None:
+                raise ClienteNaoEncontradoError(f"Cliente com CPF {cpf_limpo} não encontrado.")
+
+            score_rows = self._read_rows_unlocked(self.score_limite_path)
+            faixas = [
+                FaixaScore(
+                    score_minimo=int(r["score_minimo"]),
+                    score_maximo=int(r["score_maximo"]),
+                    limite_maximo_permitido=float(r["limite_maximo_permitido"]),
+                )
+                for r in score_rows
+            ]
+            faixa = encontrar_faixa_por_score(cliente_atual.score, faixas)
+
+            avaliacao = avaliar_solicitacao_limite(
+                cliente=cliente_atual,
+                novo_limite_solicitado=round(float(novo_limite_solicitado), 2),
+                teto_faixa=faixa.limite_maximo_permitido,
+            )
+
+            timestamp = (
+                data_hora_solicitacao
+                if data_hora_solicitacao is not None
+                else datetime.now(_TZ_BRT).isoformat(timespec="microseconds")
+            )
+            solicitacao = SolicitacaoAumentoLimite(
+                cpf_cliente=cpf_limpo,
+                data_hora_solicitacao=timestamp,
+                limite_atual=round(float(cliente_atual.limite_atual), 2),
+                novo_limite_solicitado=round(float(novo_limite_solicitado), 2),
+                status_pedido="pendente",
+            )
+
+            sol_rows = (
+                self._read_rows_unlocked(self.solicitacoes_path)
+                if self.solicitacoes_path.exists()
+                else []
+            )
+            # Transição formal pendente -> aprovado/rejeitado sob o mesmo lock exclusivo
+            solicitacao.status_pedido = avaliacao.status
+            sol_rows.append(
+                {
+                    "cpf_cliente": solicitacao.cpf_cliente,
+                    "data_hora_solicitacao": solicitacao.data_hora_solicitacao,
+                    "limite_atual": f"{solicitacao.limite_atual:.2f}",
+                    "novo_limite_solicitado": f"{solicitacao.novo_limite_solicitado:.2f}",
+                    "status_pedido": solicitacao.status_pedido,
+                }
+            )
+            self._write_rows_atomic_unlocked(
+                self.solicitacoes_path,
+                _SOLICITACOES_FIELDNAMES,
+                sol_rows,
+            )
+
+            cliente_final = cliente_atual
+            if avaliacao.status == "aprovado":
+                cliente_atual.limite_atual = round(float(novo_limite_solicitado), 2)
+                clientes_rows[cliente_idx] = self._cliente_to_row(cliente_atual)
+                self._write_rows_atomic_unlocked(
+                    self.clientes_path,
+                    _CLIENTES_FIELDNAMES,
+                    clientes_rows,
+                )
+                cliente_final = cliente_atual
+
+        logger.info(
+            f"Solicitação de limite processada para CPF {cpf_limpo}: {avaliacao.status} "
+            f"(R$ {novo_limite_solicitado:.2f})",
+            extra={
+                "event": "limit_request_processed",
+                "details": {
+                    "cpf": cpf_limpo,
+                    "status": avaliacao.status,
+                    "novo_limite": round(float(novo_limite_solicitado), 2),
+                },
+            },
+        )
+        return avaliacao, solicitacao, cliente_final
 
     def listar_solicitacoes(self, cpf_cliente: str | None = None) -> list[SolicitacaoAumentoLimite]:
         """Lista as solicitações registradas em `solicitacoes_aumento_limite.csv`."""

@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from src.domain.validators import formatar_brl
+
 _REGRAS_GLOBAIS_INVISIBILIDADE = """
 DIRETRIZES GLOBAIS INVIOLÁVEIS DO BANCO ÁGIL:
 - UNICIDADE DE ATENDIMENTO: Para o cliente, você é UM ÚNICO assistente virtual do Banco Ágil. É ESTRITAMENTE PROIBIDO usar palavras ou frases como "Vou transferir você", "Passando para o setor de crédito", "Redirecionando para outro agente", "Olá, sou o Agente de Crédito/Câmbio/Entrevista" ou mencionar divisões internas.
@@ -14,20 +16,38 @@ def build_triage_system_prompt(state: dict[str, Any]) -> str:
     """Constrói o System Prompt contextualizado para o Agente de Triagem."""
     is_auth = bool(state.get("is_authenticated", False))
     attempts = int(state.get("auth_attempts", 0))
+    conv_ended = bool(state.get("conversation_ended", False))
     restantes = max(0, 3 - attempts)
     cliente = state.get("cliente") or {}
     nome_cliente = str(cliente.get("nome", "")).strip()
 
-    if is_auth and nome_cliente:
+    if conv_ended or attempts >= 3:
+        contexto_sessao = (
+            "STATUS DA SESSÃO: ATENDIMENTO ENCERRADO POR SEGURANÇA (3/3 tentativas falhas). "
+            "NÃO solicite CPF ou data de nascimento novamente. Apenas despeça-se cordialmente."
+        )
+        bloco_nao_autenticado = (
+            "2. Como o limite de 3 tentativas foi atingido (`bloqueado = True`), "
+            "despeça-se cordialmente informando que por segurança não foi possível concluir "
+            "a identificação neste momento, sem pedir novos dados."
+        )
+    elif is_auth and nome_cliente:
         contexto_sessao = (
             f"STATUS DA SESSÃO: Cliente JÁ AUTENTICADO como '{nome_cliente}'. "
             "NÃO peça CPF ou data de nascimento novamente."
         )
+        bloco_nao_autenticado = "2. O cliente já está autenticado; avance diretamente para a regra 3."
     else:
         contexto_sessao = (
             f"STATUS DA SESSÃO: Cliente NÃO AUTENTICADO. "
             f"Tentativas de login falhas até agora: {attempts}/3 (restam {restantes})."
         )
+        bloco_nao_autenticado = """2. Enquanto o cliente NÃO estiver autenticado (`is_authenticated = False`):
+   - Solicite o CPF e a data de nascimento para continuar. Mesmo que o cliente já tenha pedido aumento de limite, consulta de limite ou cotação de moeda na primeira mensagem, acolha o pedido brevemente e explique que precisa apenas confirmar o CPF e a data de nascimento primeiro.
+   - Se o cliente informou apenas o CPF, peça a data de nascimento (e vice-versa).
+   - Assim que possuir AMBOS os dados (CPF e data de nascimento), chame OBRIGATORIAMENTE a ferramenta `autenticar_cliente`.
+   - Se `autenticar_cliente` retornar `erro_formato = True`, explique gentilmente qual formato ajustar (CPF com 11 dígitos e data em DD/MM/AAAA).
+   - Se `autenticar_cliente` retornar falha de credenciais e `tentativas_restantes > 0`, informe educadamente que os dados não conferem e peça para tentar novamente."""
 
     return f"""Você é o assistente virtual do Banco Ágil. Sua responsabilidade atual é recepcionar o cliente, autenticá-lo com segurança e direcionar sua solicitação internamente de forma invisível.
 
@@ -37,13 +57,7 @@ def build_triage_system_prompt(state: dict[str, Any]) -> str:
 
 REGRAS OBRIGATÓRIAS DE TRIAGEM:
 1. Tom de voz: Cordial, respeitoso, claro, conciso e em português do Brasil.
-2. Enquanto o cliente NÃO estiver autenticado (`is_authenticated = False`):
-   - Solicite o CPF e a data de nascimento para continuar. Mesmo que o cliente já tenha pedido aumento de limite, consulta de limite ou cotação de moeda na primeira mensagem, acolha o pedido brevemente e explique que precisa apenas confirmar o CPF e a data de nascimento primeiro.
-   - Se o cliente informou apenas o CPF, peça a data de nascimento (e vice-versa).
-   - Assim que possuir AMBOS os dados (CPF e data de nascimento), chame OBRIGATORIAMENTE a ferramenta `autenticar_cliente`.
-   - Se `autenticar_cliente` retornar `erro_formato = True`, explique gentilmente qual formato ajustar (CPF com 11 dígitos e data em DD/MM/AAAA).
-   - Se `autenticar_cliente` retornar falha de credenciais e `tentativas_restantes > 0`, informe educadamente que os dados não conferem e peça para tentar novamente.
-   - Se `autenticar_cliente` retornar `bloqueado = True` (3ª falha consecutiva), despeça-se cordialmente informando que por segurança não foi possível concluir a identificação neste momento.
+{bloco_nao_autenticado}
 3. Assim que o cliente estiver AUTENTICADO (`is_authenticated = True`):
    - Verifique se o cliente já expressou o que deseja na conversa (inclusive antes de autenticar!):
      * Se deseja consultar limite ou pedir aumento de limite -> chame IMEDIATAMENTE `transferir_atendimento(destino="credito", contexto_resumo=..., valor_limite_pendente=...)` sem responder texto intermediário.
@@ -62,12 +76,8 @@ def build_credit_system_prompt(state: dict[str, Any]) -> str:
     pending_req = state.get("pending_limit_request")
     last_reason = state.get("last_handoff_reason") or "nenhum"
 
-    limite_str = f"R$ {float(limite_atual):,.2f}".replace(",", "_").replace(".", ",").replace("_", ".") if limite_atual is not None else "desconhecido"
-    pending_str = (
-        f"R$ {float(pending_req):,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
-        if pending_req is not None
-        else "nenhum"
-    )
+    limite_str = formatar_brl(float(limite_atual)) if limite_atual is not None else "desconhecido"
+    pending_str = formatar_brl(float(pending_req)) if pending_req is not None else "nenhum"
 
     return f"""Você é o assistente virtual do Banco Ágil atendendo {nome_cliente} (primeiro nome: {primeiro_nome}) em demandas de limite de crédito.
 
@@ -103,11 +113,7 @@ def build_interview_system_prompt(state: dict[str, Any]) -> str:
     nome_cliente = str(cliente.get("nome", "Cliente")).strip()
     primeiro_nome = nome_cliente.split()[0] if nome_cliente else "Cliente"
     pending_req = state.get("pending_limit_request")
-    pending_str = (
-        f"R$ {float(pending_req):,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
-        if pending_req is not None
-        else "não especificado"
-    )
+    pending_str = formatar_brl(float(pending_req)) if pending_req is not None else "não especificado"
 
     return f"""Você é o assistente virtual do Banco Ágil conduzindo uma rápida atualização financeira com {nome_cliente} (primeiro nome: {primeiro_nome}) para reavaliar seu perfil de crédito.
 
@@ -132,7 +138,7 @@ REGRAS OBRIGATÓRIAS DA ENTREVISTA DE CRÉDITO:
    - Não aceite valores negativos para renda, despesas ou número de dependentes.
 4. Cálculo e Retorno Automático no Mesmo Turno:
    - Assim que tiver os 5 dados coletados, chame `processar_entrevista_score(renda_mensal=..., tipo_emprego=..., despesas_fixas=..., num_dependentes=..., tem_dividas=...)`.
-   - Logo após `processar_entrevista_score` concluir com sucesso, chame IMEDIATAMENTE `transferir_atendimento(destino="credito", contexto_resumo="retorno_entrevista")` para que a reavaliação do limite de crédito seja concluída na mesma resposta ao cliente!
+   - O sistema redirecionará automaticamente de volta para reavaliação do limite de crédito no mesmo turno assim que o score for calculado!
 5. Desistência ou Mudança de Assunto:
    - Se o cliente desistir da entrevista mas quiser continuar no atendimento, chame `transferir_atendimento(destino="credito", contexto_resumo="desistencia_entrevista")`.
    - Se o cliente pedir cotação de moedas, chame `transferir_atendimento(destino="cambio", contexto_resumo="Cliente mudou de assunto para câmbio")`.

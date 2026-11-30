@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.domain.models import ValidationError
+from src.domain.models import RegraNegocioError, ValidationError
 from src.infrastructure.csv_repository import ClienteNaoEncontradoError, CSVRepository
 
 
@@ -135,3 +135,26 @@ class TestCSVRepositoryScoreESolicitacoes:
                 data_hora_solicitacao="2026-11-29T11:00:00-03:00",
                 novo_status="reprovado",  # type: ignore[arg-type]
             )
+
+    def test_processar_solicitacao_aumento_transacao_coesa_e_restaurar_seed(
+        self, csv_repo: CSVRepository
+    ) -> None:
+        # 1. Valor menor ou igual ao atual levanta RegraNegocioError sem sujar solicitacoes
+        with pytest.raises(RegraNegocioError):
+            csv_repo.processar_solicitacao_aumento("12345678901", 2000.00)
+        assert csv_repo.listar_solicitacoes() == []
+
+        # 2. Aprovação atômica atualiza ambos os CSVs na mesma transação
+        avaliacao, sol, cli = csv_repo.processar_solicitacao_aumento("12345678901", 2400.00)
+        assert avaliacao.status == "aprovado"
+        assert sol.status_pedido == "aprovado"
+        assert cli.limite_atual == 2400.00
+        assert csv_repo.buscar_cliente("12345678901").limite_atual == 2400.00  # type: ignore[union-attr]
+
+        # 3. Restauração dos dados de demonstração limpa solicitações e volta Ana para 2000.00
+        csv_repo.restaurar_dados_demonstracao()
+        clientes = csv_repo.listar_clientes()
+        assert len(clientes) == 4
+        ana = next(c for c in clientes if c.cpf == "12345678901")
+        assert ana.limite_atual == 2000.00
+        assert csv_repo.listar_solicitacoes() == []

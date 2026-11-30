@@ -1,5 +1,6 @@
 """Funções puras de validação e normalização de CPF, datas, moedas e valores."""
 
+import math
 import re
 import unicodedata
 from datetime import date, datetime
@@ -228,6 +229,19 @@ def parse_valor_monetario(valor_raw: str | float) -> float:
         limpo = limpo.replace(",", ".")
 
     try:
-        return float(limpo)
+        valor_float = float(limpo)
     except ValueError as exc:
         raise ValidationError(f"Não foi possível converter '{valor_raw}' em valor numérico.") from exc
+
+    if not math.isfinite(valor_float):
+        raise ValidationError("Valor monetário deve ser um número finito.")
+
+    return valor_float
+
+
+def formatar_brl(valor: float | None) -> str:
+    """Formata um valor numérico em moeda brasileira (ex.: R$ 2.500,00)."""
+    if valor is None:
+        return "—"
+    texto = f"{float(valor):,.2f}"
+    return "R$ " + texto.replace(",", "_").replace(".", ",").replace("_", ".")
