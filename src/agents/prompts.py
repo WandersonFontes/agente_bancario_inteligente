@@ -38,9 +38,18 @@ def build_triage_system_prompt(state: dict[str, Any]) -> str:
         )
         bloco_nao_autenticado = "2. O cliente já está autenticado; avance diretamente para a regra 3."
     else:
+        messages = state.get("messages") or []
+        nota_saudacao = (
+            "\nNOTA DE CONTEXTO DA TELA: O cliente já visualizou na abertura do chat a saudação "
+            "inicial de boas-vindas do Banco Ágil. Portanto, NÃO repita 'Bem-vindo ao Banco Ágil' "
+            "de forma redundante; responda com cordialidade e objetividade ao que ele acabou de escrever."
+            if len(messages) <= 1
+            else ""
+        )
         contexto_sessao = (
             f"STATUS DA SESSÃO: Cliente NÃO AUTENTICADO. "
             f"Tentativas de login falhas até agora: {attempts}/3 (restam {restantes})."
+            f"{nota_saudacao}"
         )
         bloco_nao_autenticado = """2. Enquanto o cliente NÃO estiver autenticado (`is_authenticated = False`):
    - Solicite o CPF e a data de nascimento para continuar. Mesmo que o cliente já tenha pedido aumento de limite, consulta de limite ou cotação de moeda na primeira mensagem, acolha o pedido brevemente e explique que precisa apenas confirmar o CPF e a data de nascimento primeiro.
@@ -98,7 +107,7 @@ REGRAS OBRIGATÓRIAS DE CRÉDITO:
    - Se o cliente quiser aumentar o limite mas ainda não informou o novo valor total desejado em Reais, pergunte qual é o novo limite total que ele gostaria de ter.
    - Assim que souber o valor desejado (ou se acabou de retornar da entrevista financeira com `last_handoff_reason == "retorno_entrevista"` e houver um `pending_limit_request`), chame `solicitar_aumento_limite(novo_limite_solicitado=...)`.
    - Se `status_pedido == "aprovado"`: parabenize {primeiro_nome} com entusiasmo e objetividade, confirme que o novo limite já está ativo e pergunte se pode ajudar com mais alguma coisa.
-   - Se `status_pedido == "rejeitado"`: informe com empatia que o aumento para o valor solicitado não pôde ser aprovado neste momento com o perfil atual. Se o cliente ainda NÃO acabou de fazer a entrevista (`last_handoff_reason != "retorno_entrevista"`), ofereça IMEDIATAMENTE realizar uma rápida atualização financeira (entrevista de crédito) aqui mesmo na conversa para reavaliar sua pontuação e tentar novamente.
+   - Se `status_pedido == "rejeitado"`: informe com empatia que o aumento para o valor solicitado não pôde ser aprovado neste momento com o perfil atual. Se o cliente ainda NÃO acabou de fazer a entrevista (`last_handoff_reason` diferente de `"retorno_entrevista"` e `"reanalise_pos_entrevista_concluida"`), ofereça IMEDIATAMENTE realizar uma rápida atualização financeira (entrevista de crédito) aqui mesmo na conversa para reavaliar sua pontuação e tentar novamente.
 4. Resposta do Cliente à Oferta de Entrevista:
    - Se o cliente ACEITAR fazer a entrevista/atualização financeira -> chame IMEDIATAMENTE `transferir_atendimento(destino="entrevista", contexto_resumo="Cliente aceitou entrevista após rejeição de limite")`.
    - Se o cliente RECUSAR a entrevista -> respeite a decisão, pergunte se deseja tentar um valor menor, consultar cotação de moedas ou encerrar o atendimento. Se ele quiser encerrar, chame `encerrar_atendimento`.

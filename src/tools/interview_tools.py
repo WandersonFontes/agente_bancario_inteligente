@@ -2,7 +2,7 @@
 
 import csv
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from filelock import Timeout
 from langchain_core.messages import ToolMessage
@@ -29,11 +29,11 @@ def _get_repository() -> CSVRepository:
 
 @tool
 def processar_entrevista_score(
-    renda_mensal: float | str,
-    tipo_emprego: str,
-    despesas_fixas: float | str,
-    num_dependentes: int | float | str,
-    tem_dividas: str | bool,
+    renda_mensal: float,
+    tipo_emprego: Literal["formal", "autônomo", "desempregado"],
+    despesas_fixas: float,
+    num_dependentes: int,
+    tem_dividas: Literal["sim", "não"],
     state: Annotated[dict[str, Any] | None, InjectedState] = None,
     tool_call_id: Annotated[str, InjectedToolCallId] = "",
 ) -> Command:

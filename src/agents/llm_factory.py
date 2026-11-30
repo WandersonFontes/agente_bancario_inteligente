@@ -12,7 +12,15 @@ from src.config.settings import settings as default_settings
 
 _PLACEHOLDER_KEYS = {"", "sua_chave_gemini_aqui", "sua_chave_aqui", "your_api_key_here"}
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-FALLBACK_GEMINI_MODEL = "gemini-2.5-flash"
+FALLBACK_GEMINI_MODELS: tuple[str, ...] = ("gemini-4-hydrogen", "gemini-3.1-flash-lite")
+_DEPRECATED_GEMINI_PREFIXES = (
+    "gemini-2.5",
+    "models/gemini-2.5",
+    "gemini-2.0",
+    "models/gemini-2.0",
+    "gemini-1.5",
+    "models/gemini-1.5",
+)
 
 
 class LLMConfigurationError(RuntimeError):
@@ -32,6 +40,23 @@ def _validar_api_key(key: str, provider_name: str, env_var: str) -> str:
             f"Defina a variável de ambiente {env_var} no arquivo .env."
         )
     return limpa
+
+
+def resolve_gemini_model_name(raw_model: str) -> str:
+    """
+    Resolve o nome do modelo Gemini preservando modelos ativos explícitos e substituindo
+    automaticamente séries legadas/descontinuadas (1.5 / 2.0 / 2.5) por `gemini-4-hydrogen`.
+    """
+    cleaned = (raw_model or "").strip()
+    if not cleaned:
+        return DEFAULT_GEMINI_MODEL
+    if cleaned.lower().startswith(_DEPRECATED_GEMINI_PREFIXES):
+        logger.warning(
+            f"Modelo Gemini legado/descontinuado '{cleaned}' substituído automaticamente "
+            "por 'gemini-4-hydrogen'."
+        )
+        return "gemini-4-hydrogen"
+    return cleaned
 
 
 def is_authentication_error(exc: Exception) -> bool:
@@ -59,11 +84,10 @@ def create_chat_model(
 ) -> BaseChatModel:
     """
     Instancia e retorna o modelo de chat configurado em `settings.py` / `.env`,
-    respeitando integralmente o `llm_model` informado pelo usuário e carregando
-    apenas o SDK do provedor selecionado (*lazy import*).
+    carregando apenas o SDK do provedor selecionado (*lazy import*).
 
     Provedores suportados:
-    - `gemini`: padrão `gemini-3.5-flash-lite` via `ChatGoogleGenerativeAI`
+    - `gemini`: padrão `gemini-3.5-flash-lite` (fallbacks ativos: `gemini-4-hydrogen`, `gemini-3.1-flash-lite`)
     - `groq`: padrão `llama-3.3-70b-versatile` via `ChatGroq`
     - `openai`: padrão `gpt-4o-mini` via `ChatOpenAI`
 
@@ -78,8 +102,7 @@ def create_chat_model(
         from langchain_google_genai import ChatGoogleGenerativeAI
 
         api_key = _validar_api_key(cfg.google_api_key, "gemini", "GOOGLE_API_KEY")
-        raw_model = (cfg.llm_model or "").strip()
-        model_name = raw_model if raw_model else DEFAULT_GEMINI_MODEL
+        model_name = resolve_gemini_model_name(cfg.llm_model)
         return ChatGoogleGenerativeAI(
             model=model_name,
             google_api_key=api_key,
@@ -128,8 +151,8 @@ def invoke_chat_model_with_tools(
     """
     Invoca o modelo configurado com `bind_tools(tools)`.
     - Se ocorrer erro de autenticação/chave inválida, levanta `LLMAuthenticationError` imediatamente.
-    - Para o provedor `gemini`, aplica fallback único via `with_fallbacks` nativo apenas em falhas
-      transitórias ou indisponibilidade do modelo primário.
+    - Para o provedor `gemini`, aplica fallback apenas entre modelos ativos suportados
+      (`gemini-4-hydrogen`, `gemini-3.1-flash-lite`) em caso de falha transitória ou 404.
     """
     cfg = custom_settings if custom_settings is not None else default_settings
     primary_bound = create_chat_model(custom_settings=cfg).bind_tools(tools)
@@ -147,21 +170,24 @@ def invoke_chat_model_with_tools(
         if cfg.llm_provider.strip().lower() != "gemini":
             raise
 
-        primary_name = (cfg.llm_model or DEFAULT_GEMINI_MODEL).strip()
-        fb_name = (
-            FALLBACK_GEMINI_MODEL if primary_name != FALLBACK_GEMINI_MODEL else DEFAULT_GEMINI_MODEL
-        )
-        logger.warning(
-            f"Modelo primário '{primary_name}' indisponível ({primary_exc}); "
-            f"acionando fallback '{fb_name}'."
-        )
-        fb_cfg = cfg.model_copy(update={"llm_model": fb_name})
-        fb_bound = create_chat_model(custom_settings=fb_cfg, max_retries=1).bind_tools(tools)
-        try:
-            return fb_bound.invoke(messages)
-        except Exception as fb_exc:
-            if is_authentication_error(fb_exc):
-                raise LLMAuthenticationError(
-                    f"A chave de API do provedor '{cfg.llm_provider}' foi recusada ou é inválida."
-                ) from fb_exc
-            raise fb_exc from primary_exc
+        active_primary = resolve_gemini_model_name(cfg.llm_model)
+        candidates = [m for m in FALLBACK_GEMINI_MODELS if m != active_primary]
+        last_exc: Exception = primary_exc
+
+        for fb_name in candidates:
+            logger.warning(
+                f"Modelo primário '{active_primary}' indisponível ({primary_exc}); "
+                f"acionando fallback ativo '{fb_name}'."
+            )
+            fb_cfg = cfg.model_copy(update={"llm_model": fb_name})
+            fb_bound = create_chat_model(custom_settings=fb_cfg, max_retries=1).bind_tools(tools)
+            try:
+                return fb_bound.invoke(messages)
+            except Exception as fb_exc:
+                if is_authentication_error(fb_exc):
+                    raise LLMAuthenticationError(
+                        f"A chave de API do provedor '{cfg.llm_provider}' foi recusada ou é inválida."
+                    ) from fb_exc
+                last_exc = fb_exc
+
+        raise last_exc from primary_exc

@@ -82,7 +82,7 @@ def build_csv_error_command(
 def transferir_atendimento(
     destino: Literal["credito", "entrevista", "cambio"],
     contexto_resumo: str,
-    valor_limite_pendente: float | str | None = None,
+    valor_limite_pendente: float | None = None,
     state: Annotated[dict[str, Any] | None, InjectedState] = None,
     tool_call_id: Annotated[str, InjectedToolCallId] = "",
 ) -> Command:
