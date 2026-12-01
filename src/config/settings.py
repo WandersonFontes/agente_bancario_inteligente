@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     groq_api_key: str = Field(default="")
     openai_api_key: str = Field(default="")
 
+    # Observabilidade (Langfuse) — opcional; ativa somente se as duas chaves estiverem definidas
+    langfuse_public_key: str = Field(default="")
+    langfuse_secret_key: str = Field(default="")
+    langfuse_host: str = Field(default="https://cloud.langfuse.com")
+
     # Diretórios e arquivos de dados
     data_dir: Path = Field(default=Path("./data"))
     log_dir: Path = Field(default=Path("./logs"))

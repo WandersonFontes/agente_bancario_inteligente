@@ -13,6 +13,7 @@ from src.agents.llm_factory import LLMAuthenticationError, LLMConfigurationError
 from src.agents.nodes import build_agent_node, build_tools_node, entry_router_node
 from src.agents.state import AgentState, create_initial_state
 from src.config.logger import logger
+from src.config.observability import build_tracing_config
 from src.config.settings import Settings
 
 DEFAULT_RECURSION_LIMIT = 15
@@ -141,6 +142,7 @@ def processar_mensagem_usuario(
         "configurable": {"thread_id": thread_id},
         "recursion_limit": recursion_limit,
     }
+    config.update(build_tracing_config(thread_id))
 
     try:
         existing = graph.get_state(config)
